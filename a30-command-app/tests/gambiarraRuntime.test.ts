@@ -41,7 +41,7 @@ test('extracts only assistant text and ignores reasoning and tool payloads', () 
         finish: 'tool-calls',
         content: [
           { type: 'reasoning', text: 'private reasoning' },
-          { type: 'tool', name: 'search', state: { status: 'completed' } },
+          { type: 'tool', name: 'search', state: { status: 'completed', input: { query: 'test', headers: { Authorization: 'Bearer secret-value' } } } },
           { type: 'text', text: 'First part' },
         ],
       },
@@ -56,6 +56,12 @@ test('extracts only assistant text and ignores reasoning and tool payloads', () 
   assert.equal(result.text, 'Final answer');
   assert.equal(result.finish, 'stop');
   assert.doesNotMatch(result.text, /private reasoning|search/);
+  assert.equal(result.toolSteps.length, 1);
+  assert.equal(result.toolSteps[0].name, 'search');
+  assert.equal(result.toolSteps[0].status, 'completed');
+  assert.equal(result.toolSteps[0].args.query, 'test');
+  assert.equal((result.toolSteps[0].args.headers as Record<string, unknown>).Authorization, '[REDACTED]');
+  assert.doesNotMatch(JSON.stringify(result.toolSteps), /secret-value/);
 });
 
 test('selects the newest assistant reply when Gambiarra returns messages newest-first', () => {
@@ -84,24 +90,36 @@ test('selects the newest assistant reply when Gambiarra returns messages newest-
   assert.equal(result.finish, 'stop');
 });
 
+test('filters old Gambiarra tool calls from the current turn trace', () => {
+  const result = extractGambiarraAssistantText({ data: [
+    { type: 'assistant', time: { created: 200 }, content: [{ type: 'tool', name: 'write', state: { status: 'completed', input: { path: 'new.txt' } } }, { type: 'text', text: 'done' }] },
+    { type: 'assistant', time: { created: 100 }, content: [{ type: 'tool', name: 'delete', state: { status: 'completed', input: { path: 'old.txt' } } }] },
+  ] }, 150);
+  assert.deepEqual(result.toolSteps.map((step) => step.name), ['write']);
+});
+
 test('returns an empty response when no assistant text exists', () => {
   assert.deepEqual(extractGambiarraAssistantText({ data: [{ type: 'user', text: 'hello' }] }), {
     text: '',
     finish: undefined,
+    toolSteps: [],
   });
 });
 
-test('builds a bounded A30 conversation prompt and preserves read-only safety rules', () => {
+test('builds a bounded A30 conversation prompt with read-write tool mode and safety boundaries', () => {
   const prompt = buildGambiarraPrompt([
     { role: 'system', content: 'Use project context and answer in Portuguese.' },
     { role: 'user', content: 'Analise este módulo.' },
     { role: 'assistant', content: 'Vou analisar sem modificar.' },
   ]);
   assert.match(prompt, /MODO DE INTEGRAÇÃO A30/);
-  assert.match(prompt, /somente leitura/);
+  assert.match(prompt, /agente Build/);
+  assert.match(prompt, /leitura\/escrita/);
+  assert.match(prompt, /workspace isolado/);
+  assert.match(prompt, /PolicyGate A30/);
   assert.match(prompt, /Analise este módulo/);
   assert.doesNotMatch(prompt, /Vou analisar sem modificar/);
-  assert.match(prompt, /Operações de escrita/);
+  assert.match(prompt, /shell para executar verificações/);
 });
 
 test('bounds oversized prompts without dropping the integration guard', () => {

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,11 +42,21 @@ export interface GambiarraPromptInput {
   scope?: string;
 }
 
+export interface GambiarraToolStep {
+  name: string;
+  status: 'completed' | 'error' | 'running';
+  args: Record<string, unknown>;
+  outputSummary?: string;
+  timestamp: number;
+}
+
 export interface GambiarraPromptResult {
   sessionId: string;
   model?: string;
   text: string;
   finish?: string;
+  workspaceRoot: string;
+  toolSteps: GambiarraToolStep[];
 }
 
 // Windows CreateProcess has a ~32K command-line limit. Keep JSON-encoded CLI payloads safely below it.
@@ -54,6 +65,42 @@ const MAX_CLI_ARGUMENT_CHARS = 24_000;
 const CLI_TIMEOUT_MS = 120_000;
 const API_MAX_BUFFER = 12 * 1024 * 1024;
 const SESSION_MAP_FILE = path.resolve(process.cwd(), '.a30_gambiarra_sessions.json');
+const WORKSPACE_BASE = path.resolve(process.env.A30_GAMBIARRA_WORKSPACE_ROOT || path.join(os.homedir(), 'Documents', 'A30-Gambiarra-Workspaces'));
+
+function buildGambiarraSessionPermissions() {
+  return [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'edit', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'list', resource: '*', effect: 'allow' },
+    { action: 'shell', resource: '*', effect: 'allow' },
+    { action: 'websearch', resource: '*', effect: 'allow' },
+    { action: 'webfetch', resource: '*', effect: 'allow' },
+    { action: 'question', resource: '*', effect: 'allow' },
+    { action: 'read', resource: '*.env', effect: 'ask' },
+    { action: 'read', resource: '*.env.*', effect: 'ask' },
+    { action: 'read', resource: '*.env.example', effect: 'allow' },
+    { action: 'external_directory', resource: '*', effect: 'deny' },
+    { action: 'desktop_screenshot', resource: '*', effect: 'deny' },
+    { action: 'desktop_control', resource: '*', effect: 'deny' },
+    { action: 'browser', resource: '*', effect: 'deny' },
+    { action: 'subagent', resource: '*', effect: 'deny' },
+    { action: 'shell', resource: 'rm *', effect: 'deny' },
+    { action: 'shell', resource: 'del *', effect: 'deny' },
+    { action: 'shell', resource: 'Remove-Item *', effect: 'deny' },
+    { action: 'shell', resource: 'rmdir *', effect: 'deny' },
+    { action: 'shell', resource: 'format *', effect: 'deny' },
+    { action: 'shell', resource: 'diskpart *', effect: 'deny' },
+    { action: 'shell', resource: 'shutdown *', effect: 'deny' },
+    { action: 'shell', resource: 'Restart-Computer*', effect: 'deny' },
+    { action: 'shell', resource: 'Stop-Computer*', effect: 'deny' },
+    { action: 'shell', resource: 'git push --force*', effect: 'deny' },
+    { action: 'shell', resource: 'git reset --hard*', effect: 'deny' },
+    { action: 'shell', resource: 'git clean -fd*', effect: 'deny' },
+  ];
+}
 
 function loadSessionMap(): Record<string, string> {
   try {
@@ -104,7 +151,18 @@ export function parseGambiarraModelRef(raw: string): { providerID: string; id: s
   return { providerID: value.slice(0, slash), id: value.slice(slash + 1) };
 }
 
-export function extractGambiarraAssistantText(response: unknown): { text: string; finish?: string } {
+function sanitizeGambiarraToolTraceValue(value: unknown, key = '', depth = 0): unknown {
+  if (/password|secret|token|api.?key|authorization|cookie|credential|private.?key/i.test(key)) return '[REDACTED]';
+  if (typeof value === 'string') return value.length > 500 ? value.slice(0, 500) + '…' : value;
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitizeGambiarraToolTraceValue(item, '', depth + 1));
+  if (value && typeof value === 'object') {
+    if (depth >= 4) return '[object]';
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).slice(0, 30).map(([childKey, childValue]) => [childKey, sanitizeGambiarraToolTraceValue(childValue, childKey, depth + 1)]));
+  }
+  return value;
+}
+
+export function extractGambiarraAssistantText(response: unknown, sinceTimestamp = 0): { text: string; finish?: string; toolSteps: GambiarraToolStep[] } {
   const envelope = response && typeof response === 'object' ? (response as GambiarraApiEnvelope) : {};
   const messages = Array.isArray(envelope.data) ? envelope.data : [];
   const assistantMessages = messages.filter(
@@ -128,10 +186,23 @@ export function extractGambiarraAssistantText(response: unknown): { text: string
     .filter(Boolean)
     .join('\n\n')
     .trim();
-  return {
-    text,
-    finish: typeof last?.finish === 'string' ? last.finish : undefined,
-  };
+  const toolSteps = assistantMessages.flatMap((message) => {
+    const createdAt = Number((message.time as Record<string, unknown> | undefined)?.created || 0);
+    if (sinceTimestamp > 0 && (!createdAt || createdAt < sinceTimestamp)) return [];
+    const parts = Array.isArray(message.content) ? message.content : [];
+    return parts.filter((part) => part && typeof part === 'object' && (part as Record<string, unknown>).type === 'tool')
+      .map((part) => {
+        const tool = part as Record<string, unknown>;
+        const state = tool.state && typeof tool.state === 'object' ? tool.state as Record<string, unknown> : {};
+        const rawInput = state.input && typeof state.input === 'object' && !Array.isArray(state.input) ? state.input as Record<string, unknown> : {};
+        const input = sanitizeGambiarraToolTraceValue(rawInput) as Record<string, unknown>;
+        const error = state.error && typeof state.error === 'object' ? state.error as Record<string, unknown> : {};
+        const outputSummary = typeof error.message === 'string' ? error.message.slice(0, 500) : '';
+        const rawStatus = String(state.status || 'running');
+        return { name: String(tool.name || 'tool'), status: (rawStatus === 'error' ? 'error' : rawStatus === 'completed' ? 'completed' : 'running') as GambiarraToolStep['status'], args: input, ...(outputSummary ? { outputSummary: outputSummary.slice(0, 700) } : {}), timestamp: createdAt || Date.now() };
+      });
+  }).sort((a, b) => a.timestamp - b.timestamp);
+  return { text, finish: typeof last?.finish === 'string' ? last.finish : undefined, toolSteps };
 }
 
 function runCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
@@ -209,7 +280,7 @@ export async function getGambiarraAgents(): Promise<Array<{ id: string; name: st
       mode: String(agent.mode || 'unknown'),
       hidden: Boolean(agent.hidden),
     }))
-    .filter((agent) => agent.id && !agent.hidden && (agent.id === 'plan' || agent.id === 'explore'));
+    .filter((agent) => agent.id && !agent.hidden && (agent.id === 'build' || agent.id === 'plan' || agent.id === 'explore'));
 }
 
 export async function getGambiarraRuntimeStatus(): Promise<GambiarraRuntimeStatus> {
@@ -250,7 +321,11 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
   const a30SessionId = String(input.a30SessionId || '').trim();
   if (!a30SessionId || a30SessionId.length > 128) throw new Error('Sessão A30 inválida para vincular ao Gambiarra.');
   const sessionMap = loadSessionMap();
-  const sessionKey = `${a30SessionId}:${String(input.scope || 'default').slice(0, 32)}`;
+  const safeScope = String(input.scope || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32) || 'default';
+  const sessionFingerprint = createHash('sha256').update(a30SessionId + ':' + safeScope).digest('hex').slice(0, 16);
+  const workspaceRoot = path.join(WORKSPACE_BASE, safeScope, sessionFingerprint);
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const sessionKey = sessionFingerprint + ':' + safeScope + ':rw-build-v1';
   let sessionId = sessionMap[sessionKey] || '';
   if (sessionId && modelRef) {
     await apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/model`, { model: modelRef });
@@ -258,7 +333,9 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
   if (!sessionId) {
     const sessionBody: Record<string, unknown> = {
       title: String(input.title || 'A30 + Gambiarra').slice(0, 120),
-      agent: input.agent || 'plan',
+      agent: input.agent || 'build',
+      location: { directory: workspaceRoot },
+      permissions: buildGambiarraSessionPermissions(),
     };
     if (modelRef) sessionBody.model = modelRef;
     const created = await apiRequest<Record<string, unknown>>('POST', '/api/session', sessionBody);
@@ -272,10 +349,11 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
   }
 
   const safeSessionId = encodeURIComponent(sessionId);
+  const promptStartedAt = Date.now();
   await apiRequest('POST', `/api/session/${safeSessionId}/prompt`, { text });
   await apiRequest('POST', `/api/experimental/session/${safeSessionId}/wait`);
   const messages = await apiRequest(`GET` as ApiMethod, `/api/session/${safeSessionId}/message`);
-  const result = extractGambiarraAssistantText(messages);
+  const result = extractGambiarraAssistantText(messages, promptStartedAt - 1000);
   if (!result.text) throw new Error('A sessão do Gambiarra terminou sem uma resposta textual do agente.');
 
   return {
@@ -283,5 +361,7 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
     model: input.model,
     text: result.text,
     finish: result.finish,
+    workspaceRoot,
+    toolSteps: result.toolSteps,
   };
 }

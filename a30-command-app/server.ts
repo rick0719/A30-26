@@ -96,6 +96,7 @@ import {
 import { resolveActualModel } from './server/modules/modelIdentity.ts';
 import { ensureNonEmptyAgentText, isToolOutputFailure } from './server/modules/agentResponseQuality.ts';
 import { generateGambiarraCompletion, parseGambiarraSelection } from './server/modules/gambiarraProvider.ts';
+import { classifyRequestedOperationText } from './serverSecurity/policyGate.ts';
 import { getOpenCodeStatus, runOpenCodePrompt } from './server/modules/openCodeRuntime.ts';
 import {
   getGambiarraAgents,
@@ -8902,12 +8903,6 @@ async function callNvidiaChatStream(
   const safeCustomTools = customTools ? sanitizeJsonValueDeep(customTools) : undefined;
   const gambiarraModel = parseGambiarraSelection(model);
   if (gambiarraModel) {
-    if (withTools) {
-      if (!apiKey && !getCoarenaApiKey()) throw new Error('GAMBIARRA_TOOL_BRIDGE_PENDING: este pedido exige ferramentas A30, mas nenhum provedor de ações está configurado.');
-      const actionModel = process.env.A30_ACTION_MODEL || 'minimaxai/minimax-m3.1-flash';
-      const actionResult = await callNvidiaChatStream(apiKey, actionModel, safeMessages, true, temperature, maxTokens, safeCustomTools, onDelta, providerContext);
-      return { ...actionResult, _requestedModel: model, _modelFallbackReason: 'Ações A30 com ferramentas usam o provedor de execução autorizado.' };
-    }
     const completion = await generateGambiarraCompletion({ messages: safeMessages, requestedModel: gambiarraModel, sessionId: providerContext?.sessionId, scope: providerContext?.scope || 'agent' });
     const firstChoice = (completion.choices as Array<{ message?: { content?: string } }> | undefined)?.[0];
     const answer = String(firstChoice?.message?.content || '');
@@ -14279,17 +14274,8 @@ print(json.dumps({'ok': True, 'targetDir': target, 'extracted': extracted, 'npmI
       }
 
       const lastUserText = String(historyInput[historyInput.length - 1]?.content || '').trim();
-      const explicitToolIntent = /(?:execute|executa|rode|rodar|crie|criar|gere|gerar|edite|editar|corrija|arrume|abra|abrir|instale|instalar|reverter|desfazer|agende|agendar|envie|enviar|mande|mandar|responda|responder|configure|configurar|delete|deletar|apague|remova|remover|salve|salvar|escreva|escrever|atualize|atualizar|desenhe|desenhar|baixe|baixar)/i.test(lastUserText);
+      const explicitToolIntent = /\b(?:execute|executa|rode|rodar|crie|criar|gere|gerar|edite|editar|corrija|corrigir|arrume|arrumar|abra|abrir|instale|instalar|reverter|desfazer|agende|agendar|envie|enviar|mande|mandar|responda|responder|configure|configurar|delete|deletar|apague|apagar|remova|remover|salve|salvar|escreva|escrever|atualize|atualizar|desenhe|desenhar|baixe|baixar|leia|ler|liste|listar|mostre|mostrar|veja|ver|analise|analisar|inspecione|inspecionar|pesquise|pesquisar|busque|buscar|procure|procurar|verifique|verificar|confira|conferir|monitore|monitorar|compare|comparar|localize|localizar|fa[c\xE7]a|fa[z\xE7]|construa|construir|implemente|implementar|organize|organizar|descubra|descobrir|identifique|identificar)\b/i.test(lastUserText);
       autoTools = autoTools && explicitToolIntent;
-      const selectedGambiarraModel = parseGambiarraSelection(model);
-      if (selectedGambiarraModel && autoTools) {
-        if (cfg.nvidiaApiKey || getCoarenaApiKey()) {
-          // Keep A30 tool execution on its established tool-capable provider until the Gambiarra approval bridge is complete.
-          model = process.env.A30_ACTION_MODEL || 'minimaxai/minimax-m3.1-flash';
-        } else {
-          autoTools = false;
-        }
-      }
       if (!autoTools && !parseGambiarraSelection(model)) {
         const defaultRef = String(process.env.GAMBIARRA_DEFAULT_MODEL || 'opencode/deepseek-v4.1-flash-free').trim();
         model = `gambiarra::${defaultRef}`;
@@ -14574,6 +14560,18 @@ print(json.dumps({'ok': True, 'targetDir': target, 'extracted': extracted, 'npmI
             throw chatErr;
           }
         }
+        const gambiarraToolSteps = Array.isArray(completion._gambiarraToolSteps) ? completion._gambiarraToolSteps as Array<Record<string, unknown>> : [];
+        for (const step of gambiarraToolSteps) {
+          const toolName = String(step.name || 'tool');
+          const toolArgs = step.args && typeof step.args === 'object' && !Array.isArray(step.args) ? step.args as Record<string, unknown> : {};
+          const toolStatus = String(step.status || 'completed');
+          const toolId = 'gambiarra-' + crypto.randomUUID();
+          const toolOutput = JSON.stringify({ provider: 'Gambiarra Build', status: toolStatus, summary: String(step.outputSummary || '').slice(0, 700) });
+          sendEvent('tool_call', { id: toolId, name: toolName, args: toolArgs, provider: 'gambiarra' });
+          sendEvent('tool_result', { id: toolId, name: toolName, output: toolOutput, provider: 'gambiarra' });
+          executedToolsLog.push({ name: 'gambiarra.' + toolName, args: toolArgs, outputSummary: 'Gambiarra Build ' + toolStatus + (step.outputSummary ? ': ' + String(step.outputSummary).slice(0, 180) : '') });
+        }
+
         const choices = completion.choices as Array<{ message?: Record<string, unknown> }> | undefined;
         const msg = choices?.[0]?.message;
         if (!msg) {
@@ -14678,6 +14676,27 @@ print(json.dumps({'ok': True, 'targetDir': target, 'extracted': extracted, 'npmI
                 });
                 continue;
               }
+            }
+            const policyCheck = classifyRequestedOperationText(fnName + ' ' + JSON.stringify(parsedArgs));
+            if (policyCheck.blocked) {
+              const policyOut = JSON.stringify({
+                ok: false,
+                policyBlocked: true,
+                error: policyCheck.reason,
+              });
+              sendEvent('tool_result', { id: tc.id, name: fnName, output: policyOut });
+              executedToolsLog.push({
+                name: fnName,
+                args: parsedArgs,
+                outputSummary: '[PolicyGate] ' + policyCheck.reason,
+              });
+              messages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                name: fnName,
+                content: policyOut,
+              });
+              continue;
             }
             const loopCheck = guardBrainToolCall(brainSessionId, fnName, parsedArgs);
             if (!loopCheck.allowed) {

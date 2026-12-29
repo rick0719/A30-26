@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { classifyRequestedOperationText } from '../../serverSecurity/policyGate.ts';
 import {
   getGambiarraModels,
   parseGambiarraModelRef,
@@ -76,8 +77,10 @@ export function buildGambiarraPrompt(messages: GambiarraChatMessage[], maxChars 
   const guard = [
     '[MODO DE INTEGRAÇÃO A30]',
     'Você é o motor de inteligência do A30. Responda em português brasileiro, preserve o contexto fornecido e seja tecnicamente preciso.',
-    'Esta rota usa o agente Plan em modo somente leitura. Você pode analisar, pesquisar e propor código, mas não deve afirmar que executou ações, alterou arquivos ou enviou mensagens.',
-    'Operações de escrita, execução no hospedeiro e envio por conectores continuam sob controle do A30, PolicyGate e aprovação humana.',
+    'Esta rota usa o agente Build do GambiarraFree em modo leitura/escrita, com chamadas reais de ferramentas no workspace isolado desta sessão.',
+    'Use read/glob/grep para inspecionar, edit para criar e alterar arquivos, shell para executar verificações e websearch/webfetch para pesquisar quando necessário.',
+    'Não tente acessar diretórios externos ao workspace. Leitura de arquivos .env e .env.* exige aprovação; nunca exponha credenciais. Controle de desktop e navegador automatizado permanecem desativados nesta integração.',
+    'Não afirme que criou, alterou ou testou algo sem confirmar o resultado real da ferramenta. Respeite o PolicyGate A30 e não execute operações ofensivas proibidas.',
     '',
   ].join('\n');
   const transcript = safe.join('\n\n');
@@ -95,6 +98,8 @@ export async function generateGambiarraCompletion(options: GambiarraCompletionOp
     throw new Error('GAMBIARRA_TEXT_ONLY: esta rota ainda não encaminha imagens/áudio/vídeo. Configure um provedor multimodal para analisar anexos.');
   }
   const prompt = buildGambiarraPrompt(options.messages, options.maxPromptChars);
+  const policy = classifyRequestedOperationText(prompt);
+  if (policy.blocked) throw new Error('[PolicyGate] ' + policy.reason);
   if (!prompt.trim()) throw new Error('GAMBIARRA_EMPTY_PROMPT: nenhuma mensagem textual foi fornecida.');
 
   const requested = String(options.requestedModel || '').trim();
@@ -108,7 +113,7 @@ export async function generateGambiarraCompletion(options: GambiarraCompletionOp
     text: prompt,
     model,
     title: `A30 ${scope} · Gambiarra`,
-    agent: 'plan',
+    agent: 'build',
     scope,
   });
 
@@ -119,12 +124,14 @@ export async function generateGambiarraCompletion(options: GambiarraCompletionOp
     model: result.model || model || 'gambiarra/default',
     choices: [{
       index: 0,
-      message: { role: 'assistant', content: result.text },
+      message: { role: 'assistant', content: result.toolSteps.length > 0 ? result.text + '\n\nWorkspace de trabalho: ' + result.workspaceRoot : result.text },
       finish_reason: 'stop',
     }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     _provider: 'gambiarra',
     _actualModel: result.model || model || 'gambiarra/default',
     _gambiarraSessionId: result.sessionId,
+    _gambiarraWorkspaceRoot: result.workspaceRoot,
+    _gambiarraToolSteps: result.toolSteps,
   };
 }
