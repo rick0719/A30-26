@@ -1,0 +1,287 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+type ApiMethod = 'GET' | 'POST';
+
+interface GambiarraApiEnvelope<T = unknown> {
+  data?: T;
+  [key: string]: unknown;
+}
+
+export interface GambiarraModel {
+  id: string;
+  providerID: string;
+  name: string;
+  enabled: boolean;
+  status: string;
+  capabilities: Record<string, unknown>;
+  limit?: Record<string, unknown>;
+}
+
+export interface GambiarraRuntimeStatus {
+  available: boolean;
+  version?: string;
+  modelCount: number;
+  agentCount: number;
+  skillCount: number;
+  integrationCount: number;
+  mcpServerCount: number;
+  cliPath?: string;
+  error?: string;
+}
+
+export interface GambiarraPromptInput {
+  text: string;
+  a30SessionId: string;
+  model?: string;
+  title?: string;
+  agent?: string;
+  scope?: string;
+}
+
+export interface GambiarraPromptResult {
+  sessionId: string;
+  model?: string;
+  text: string;
+  finish?: string;
+}
+
+// Windows CreateProcess has a ~32K command-line limit. Keep JSON-encoded CLI payloads safely below it.
+const MAX_PROMPT_LENGTH = 12_000;
+const MAX_CLI_ARGUMENT_CHARS = 24_000;
+const CLI_TIMEOUT_MS = 120_000;
+const API_MAX_BUFFER = 12 * 1024 * 1024;
+const SESSION_MAP_FILE = path.resolve(process.cwd(), '.a30_gambiarra_sessions.json');
+
+function loadSessionMap(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SESSION_MAP_FILE, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key.length <= 128 && typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionMap(map: Record<string, string>): void {
+  const tempPath = SESSION_MAP_FILE + '.tmp';
+  fs.writeFileSync(tempPath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tempPath, SESSION_MAP_FILE);
+}
+
+export function resolveGambiarraCliPath(): string {
+  const configured = String(process.env.GAMBIARRA_CLI_PATH || '').trim();
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const candidates = [
+    configured,
+    path.resolve(process.cwd(), '..', 'GambiarraFree', 'package', 'engine', 'opencode-cli.exe'),
+    path.resolve(process.cwd(), 'GambiarraFree', 'package', 'engine', 'opencode-cli.exe'),
+    path.resolve(process.cwd(), '..', '..', 'GambiarraFree', 'package', 'engine', 'opencode-cli.exe'),
+    path.join(localAppData, 'GambiarraFree', 'engine', 'opencode-cli.exe'),
+  ].filter(Boolean);
+
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!found) {
+    throw new Error(
+      'Gambiarra CLI não encontrado. Configure GAMBIARRA_CLI_PATH ou instale GambiarraFree com engine/opencode-cli.exe.'
+    );
+  }
+  return found;
+}
+
+export function parseGambiarraModelRef(raw: string): { providerID: string; id: string } | null {
+  const value = String(raw || '').trim();
+  const slash = value.indexOf('/');
+  if (slash <= 0 || slash === value.length - 1) return null;
+  return { providerID: value.slice(0, slash), id: value.slice(slash + 1) };
+}
+
+export function extractGambiarraAssistantText(response: unknown): { text: string; finish?: string } {
+  const envelope = response && typeof response === 'object' ? (response as GambiarraApiEnvelope) : {};
+  const messages = Array.isArray(envelope.data) ? envelope.data : [];
+  const assistantMessages = messages.filter(
+    (message) => message && typeof message === 'object' && (message as Record<string, unknown>).type === 'assistant'
+  ) as Array<Record<string, unknown>>;
+
+  // Gambiarra's /message endpoint returns items newest-first. Select by the
+  // provider timestamp, not array position, because API ordering can vary.
+  const latest = assistantMessages.reduce<Record<string, unknown> | undefined>((selected, candidate) => {
+    const candidateTime = Number((candidate.time as Record<string, unknown> | undefined)?.created || 0);
+    const selectedTime = Number((selected?.time as Record<string, unknown> | undefined)?.created || 0);
+    if (!selected) return candidate;
+    if (candidateTime > 0 && (selectedTime <= 0 || candidateTime > selectedTime)) return candidate;
+    if (candidateTime <= 0 && selectedTime <= 0) return candidate;
+    return selected;
+  }, undefined);
+  const last = latest;
+  const text = (Array.isArray(last?.content) ? last.content : [])
+    .filter((part) => part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text')
+    .map((part) => String((part as Record<string, unknown>).text || ''))
+    .filter(Boolean)
+    .join('\n\n')
+    .trim();
+  return {
+    text,
+    finish: typeof last?.finish === 'string' ? last.finish : undefined,
+  };
+}
+
+function runCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
+  const cliPath = resolveGambiarraCliPath();
+  const argumentChars = args.reduce((total, arg) => total + String(arg).length + 1, 0);
+  if (argumentChars > MAX_CLI_ARGUMENT_CHARS) {
+    return Promise.reject(new Error(
+      `GAMBIARRA_PAYLOAD_TOO_LARGE: solicitação com ${argumentChars} caracteres excede o limite seguro do processo Windows. Reduza o contexto da conversa e tente novamente.`
+    ));
+  }
+  return new Promise((resolve, reject) => {
+    execFile(
+      cliPath,
+      args,
+      {
+        cwd: process.cwd(),
+        windowsHide: true,
+        timeout: timeoutMs,
+        maxBuffer: API_MAX_BUFFER,
+        encoding: 'utf8',
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || stdout || error.message || 'Falha ao executar Gambiarra CLI.').trim();
+          reject(new Error(detail.slice(0, 1200)));
+          return;
+        }
+        resolve(String(stdout || '').trim());
+      }
+    );
+  });
+}
+
+async function apiRequest<T = unknown>(method: ApiMethod, endpoint: string, body?: unknown): Promise<T> {
+  const args = ['api', method, endpoint];
+  if (body !== undefined) args.push('--data', JSON.stringify(body));
+  const raw = await runCli(args);
+  if (!raw) return null as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error('Gambiarra retornou uma resposta não JSON para ' + method + ' ' + endpoint + '.');
+  }
+}
+
+function dataArray<T>(value: unknown): T[] {
+  if (!value || typeof value !== 'object') return [];
+  const data = (value as GambiarraApiEnvelope).data;
+  return Array.isArray(data) ? (data as T[]) : [];
+}
+
+export async function getGambiarraModels(): Promise<GambiarraModel[]> {
+  const response = await apiRequest('GET', '/api/model');
+  return dataArray<Record<string, unknown>>(response).map((model) => ({
+    id: String(model.id || model.modelID || ''),
+    providerID: String(model.providerID || ''),
+    name: String(model.name || model.id || model.modelID || 'Modelo sem nome'),
+    enabled: model.enabled !== false,
+    status: String(model.status || 'unknown'),
+    capabilities:
+      model.capabilities && typeof model.capabilities === 'object'
+        ? (model.capabilities as Record<string, unknown>)
+        : {},
+    limit: model.limit && typeof model.limit === 'object' ? (model.limit as Record<string, unknown>) : undefined,
+  })).filter((model) => model.id && model.providerID);
+}
+
+export async function getGambiarraAgents(): Promise<Array<{ id: string; name: string; description: string; mode: string; hidden: boolean }>> {
+  const response = await apiRequest('GET', '/api/agent');
+  return dataArray<Record<string, unknown>>(response)
+    .map((agent) => ({
+      id: String(agent.id || ''),
+      name: String(agent.name || agent.id || 'Agente'),
+      description: String(agent.description || ''),
+      mode: String(agent.mode || 'unknown'),
+      hidden: Boolean(agent.hidden),
+    }))
+    .filter((agent) => agent.id && !agent.hidden && (agent.id === 'plan' || agent.id === 'explore'));
+}
+
+export async function getGambiarraRuntimeStatus(): Promise<GambiarraRuntimeStatus> {
+  const cliPath = resolveGambiarraCliPath();
+  const [info, models, agents, skills, integrations, mcp] = await Promise.all([
+    apiRequest<Record<string, unknown>>('GET', '/api/info'),
+    apiRequest('GET', '/api/model'),
+    apiRequest('GET', '/api/agent'),
+    apiRequest('GET', '/api/skill'),
+    apiRequest('GET', '/api/integration'),
+    apiRequest('GET', '/api/mcp'),
+  ]);
+  const infoData = (info && typeof info === 'object' && 'data' in info ? (info as GambiarraApiEnvelope).data : info) as
+    | Record<string, unknown>
+    | undefined;
+  return {
+    available: true,
+    version: typeof infoData?.version === 'string' ? infoData.version : 'unknown',
+    modelCount: dataArray(models).length,
+    agentCount: dataArray(agents).length,
+    skillCount: dataArray(skills).length,
+    integrationCount: dataArray(integrations).length,
+    mcpServerCount: dataArray(mcp).length,
+    cliPath,
+  };
+}
+
+export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<GambiarraPromptResult> {
+  const text = String(input.text || '').trim();
+  if (!text) throw new Error('Informe uma mensagem para o Gambiarra.');
+  if (text.length > MAX_PROMPT_LENGTH) throw new Error(`A mensagem excede o limite de ${MAX_PROMPT_LENGTH} caracteres.`);
+
+  const modelRef = input.model ? parseGambiarraModelRef(input.model) : null;
+  if (input.model && !modelRef) {
+    throw new Error('Modelo inválido. Use o formato provider/model.');
+  }
+
+  const a30SessionId = String(input.a30SessionId || '').trim();
+  if (!a30SessionId || a30SessionId.length > 128) throw new Error('Sessão A30 inválida para vincular ao Gambiarra.');
+  const sessionMap = loadSessionMap();
+  const sessionKey = `${a30SessionId}:${String(input.scope || 'default').slice(0, 32)}`;
+  let sessionId = sessionMap[sessionKey] || '';
+  if (sessionId && modelRef) {
+    await apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/model`, { model: modelRef });
+  }
+  if (!sessionId) {
+    const sessionBody: Record<string, unknown> = {
+      title: String(input.title || 'A30 + Gambiarra').slice(0, 120),
+      agent: input.agent || 'plan',
+    };
+    if (modelRef) sessionBody.model = modelRef;
+    const created = await apiRequest<Record<string, unknown>>('POST', '/api/session', sessionBody);
+    const createdData = (created?.data && typeof created.data === 'object' ? created.data : created) as
+      | Record<string, unknown>
+      | undefined;
+    sessionId = String(createdData?.id || '');
+    if (!sessionId) throw new Error('Gambiarra não retornou o identificador da sessão.');
+    sessionMap[sessionKey] = sessionId;
+    saveSessionMap(sessionMap);
+  }
+
+  const safeSessionId = encodeURIComponent(sessionId);
+  await apiRequest('POST', `/api/session/${safeSessionId}/prompt`, { text });
+  await apiRequest('POST', `/api/experimental/session/${safeSessionId}/wait`);
+  const messages = await apiRequest(`GET` as ApiMethod, `/api/session/${safeSessionId}/message`);
+  const result = extractGambiarraAssistantText(messages);
+  if (!result.text) throw new Error('A sessão do Gambiarra terminou sem uma resposta textual do agente.');
+
+  return {
+    sessionId,
+    model: input.model,
+    text: result.text,
+    finish: result.finish,
+  };
+}

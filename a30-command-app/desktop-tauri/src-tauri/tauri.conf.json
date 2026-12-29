@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "A30 Command",
+  "version": "2.0.0",
+  "identifier": "com.a30.command",
+  "build": {
+    "devUrl": "http://localhost:3000",
+    "frontendDist": "../../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "A30 Command",
+        "width": 1280,
+        "height": 820,
+        "resizable": true
+      },
+      {
+        "label": "orb",
+        "title": "A30 Orb",
+        "width": 96,
+        "height": 96,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "skipTaskbar": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

@@ -1,0 +1,25 @@
+﻿# Dependencies and build output
+**/node_modules/
+**/dist/
+**/build/
+**/coverage/
+**/.vite/
+**/.cache/
+
+# Local runtime state and credentials
+.env
+.env.*
+!.env.example
+**/.a30-session.key
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.log
+**/logs/
+**/data/local/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

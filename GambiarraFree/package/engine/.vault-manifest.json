@@ -1,0 +1,36 @@
+{
+  "version": "6.0.0",
+  "build_id": "6d5744923dcd46cc",
+  "entries": [
+    {
+      "rel_path": "opencode-cli.exe",
+      "size": 270199296,
+      "blake3_hex": "05628fca3baf357ffe4cb553c4843e66c4668d150e149c3b4a4a73794b2c1703"
+    },
+    {
+      "rel_path": "deps/tor/tor.exe",
+      "size": 10248704,
+      "blake3_hex": "5b45c99f5d2811ae2f9b45dd5259cf352bb05554ff0e0ac6e16edae599446c75"
+    },
+    {
+      "rel_path": "deps/tor/geoip",
+      "size": 9855249,
+      "blake3_hex": "7b96efc3a520320ab9bae165271fc421026cd761fcd692f210f988df895d42c5"
+    },
+    {
+      "rel_path": "deps/tor/geoip6",
+      "size": 16075127,
+      "blake3_hex": "a4dfc1ade081f76b3980fadd63fc39304ec66687d9b5a2616d40e7e841db0d63"
+    },
+    {
+      "rel_path": "deps/impersonate/curl-impersonate.exe",
+      "size": 4300800,
+      "blake3_hex": "9e16dfc607c52a71ddbc0bc8c3a001da9e618186e0f583a5603e9310b7b261cf"
+    },
+    {
+      "rel_path": "deps/impersonate/LICENSE",
+      "size": 1098,
+      "blake3_hex": "79b5f28736b009941af1f469a006efc514b9d9fc59b43d346bc5741d9f522801"
+    }
+  ]
+}

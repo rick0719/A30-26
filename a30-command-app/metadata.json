@@ -1,0 +1,8 @@
+{
+  "name": "A30 Command",
+  "description": "Plataforma remota para controlar um servidor no celular hospedeiro a partir de outro celular, com IA da NVIDIA integrada a todo o sistema, navegador ao vivo em tempo real e estúdio de geração de código.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

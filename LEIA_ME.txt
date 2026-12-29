@@ -1,0 +1,13 @@
+A30 Command — Kit Completo Windows (PC / Notebook) (Servidor v29.0 + a30-command-app)
+========================================================================================
+
+Sistema alvo: Windows (PC / Notebook)
+
+1) Extrair no diretorio pessoal (HOME / ~):
+   $dirs = @(); try { $dirs += [Environment]::ExpandEnvironmentVariables((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -EA 0).'{374DE290-123F-4565-9164-39C4925E467B}') } catch {}; $dirs += "$env:USERPROFILE\Downloads","$env:USERPROFILE\Desktop"; foreach ($p in (Get-ChildItem "$env:LOCALAPPDATA\Google\Chrome\User Data\*\Preferences","$env:LOCALAPPDATA\Microsoft\Edge\User Data\*\Preferences","$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\User Data\*\Preferences" -EA 0)) { try { $j = Get-Content $p.FullName -Raw | ConvertFrom-Json; if ($j.download.default_directory) { $dirs += $j.download.default_directory } } catch {} }; $z = $dirs | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'a30-windows*.zip' -File -EA 0 } | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (-not $z) { $z = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' } | ForEach-Object { Get-ChildItem -Path $_.Root -Filter 'a30-windows*.zip' -File -Depth 2 -EA 0 } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }; if ($z) { Write-Host "Extraindo: $($z.FullName)"; Expand-Archive -LiteralPath $z.FullName -DestinationPath $HOME -Force } else { Write-Host "[ERRO] a30-windows.zip nao encontrado em Downloads, Chrome/Edge/Brave ou discos locais." -ForegroundColor Red }
+
+2) Limpar instalacao anterior (preservando ~/.a30_env), instalar dependencias e iniciar:
+   powershell -ExecutionPolicy Bypass -File "$HOME\limpar_e_instalar_windows.ps1" -AutoStart
+
+   * Dica: passe --reset-total (POSIX) ou -ResetTotal (Windows) para limpar tambem ~/agente_a30.
+   * Este ZIP ja inclui a pasta completa ~/a30-command-app atualizada e compilada!

@@ -1,0 +1,57 @@
+# Dependencies and generated builds
+node_modules/
+dist/
+build/
+coverage/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+firebase-applet-config.json
+debug.keystore
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+
+# A30 local runtime state, sessions, traces and caches
+.a30*
+.local_*
+.local-chat*
+.local_file_backups.json
+.local_scheduler.json
+.local_unified_memory*
+.local_sec_intel*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local generated knowledge graph and media
+graphify-out/
+.a30_youtube_renders/
+.local_chat_media/
+
+# Backups and temporary artifacts
+*.bak
+*.backup
+*.tmp
+*.temp
+.a30-*.mjs
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
