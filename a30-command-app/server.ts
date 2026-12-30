@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import httpProxy from 'http-proxy';
 import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { A30_BROWSER_DAEMON_PY, A30_BROWSER_DAEMON_VERSION } from './src/lib/browserDaemonTemplate.ts';
@@ -97,7 +98,14 @@ import { resolveActualModel } from './server/modules/modelIdentity.ts';
 import { ensureNonEmptyAgentText, isToolOutputFailure } from './server/modules/agentResponseQuality.ts';
 import { generateGambiarraCompletion, parseGambiarraSelection } from './server/modules/gambiarraProvider.ts';
 import { classifyRequestedOperationText } from './serverSecurity/policyGate.ts';
-import { getOpenCodeStatus, runOpenCodePrompt } from './server/modules/openCodeRuntime.ts';
+import {
+  buildSoftwareEngineeringContext,
+  finalizeEngineeringState,
+  inventoryWorkspace,
+  loadEngineeringState,
+  saveEngineeringState,
+} from './server/modules/softwareEngineeringOrchestrator.ts';
+import { getOpenCodeStatus, getOpenCodeWorkspaceRoot, getOpenCodeUiAccessToken, getOpenCodeProxyAuthorization, isOpenCodeGambiarraAuthorized, runOpenCodePrompt, listOpenCodeWorkspaceFiles, readOpenCodeWorkspaceFile, writeOpenCodeWorkspaceFile, createOpenCodeWorkspaceDirectory } from './server/modules/openCodeRuntime.ts';
 import {
   getGambiarraAgents,
   getGambiarraModels,
@@ -219,6 +227,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const OPEN_CODE_UI_PORT = Number(process.env.A30_OPENCODE_UI_PORT || 4098);
+const openCodeUiProxy = httpProxy.createProxyServer({ target: 'http://127.0.0.1:4097', ws: true, changeOrigin: true, proxyTimeout: 120000 });
+openCodeUiProxy.on('error', (_error, _request, response) => {
+  if (response && 'writeHead' in response && !response.headersSent) {
+    response.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('OpenCode UI indispon?vel. Ative o motor OpenCode na aba Gerar C?digo.');
+  }
+});
 const ALLOW_LAN_HOST = process.env.ALLOW_LAN_HOST === 'true';
 const NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 
@@ -9280,14 +9296,322 @@ async function startServer() {
     }
   });
 
+
+  // Private OpenAI-compatible gateway: exposes the live GambiarraFree catalog to OpenCode.
+  const authorizeOpenCodeGambiarra = (req: Request, res: Response): boolean => {
+    if (isOpenCodeGambiarraAuthorized(req.headers.authorization)) return true;
+    res.status(401).json({ error: { message: 'Credencial interna do gateway A30 inválida.', type: 'authentication_error' } });
+    return false;
+  };
+
+  const handleOpenCodeGambiarraModels = async (req: Request, res: Response) => {
+    if (!authorizeOpenCodeGambiarra(req, res)) return;
+    try {
+      const models = await getGambiarraModels();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        object: 'list',
+        data: models.filter((model) => model.enabled && model.status === 'active').map((model) => ({
+          id: model.providerID + '/' + model.id,
+          object: 'model',
+          created: 0,
+          owned_by: model.providerID,
+        })),
+      });
+    } catch (error) {
+      res.status(503).json({ error: { message: error instanceof Error ? error.message : 'Catálogo Gambiarra indisponível.', type: 'server_error' } });
+    }
+  };
+
+  const handleOpenCodeGambiarraCompletion = async (req: Request, res: Response, forcedSessionId?: string) => {
+    if (!authorizeOpenCodeGambiarra(req, res)) return;
+    const body = (req.body || {}) as {
+      model?: unknown;
+      messages?: Array<{ role?: unknown; content?: unknown }>;
+      user?: unknown;
+      stream?: unknown;
+    };
+    try {
+      const rawModel = String(body.model || '').replace(/^a30-gambiarra\//, '');
+      const catalog = await getGambiarraModels();
+      const selected = catalog.find((model) => (model.providerID + '/' + model.id) === rawModel && model.enabled && model.status === 'active');
+      if (!selected) {
+        res.status(400).json({ error: { message: 'Modelo Gambiarra não disponível: ' + rawModel, type: 'invalid_request_error' } });
+        return;
+      }
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const transcript = messages.map((message) => {
+        const role = String(message.role || 'user').toUpperCase().slice(0, 24);
+        const content = typeof message.content === 'string'
+          ? message.content
+          : Array.isArray(message.content)
+            ? message.content.filter((part: any) => part && part.type === 'text').map((part: any) => String(part.text || '')).join('\n')
+            : '';
+        return content ? '[' + role + ']\n' + content : '';
+      }).filter(Boolean).join('\n\n');
+      if (!transcript.trim()) {
+        res.status(400).json({ error: { message: 'A solicitação não contém mensagens textuais.', type: 'invalid_request_error' } });
+        return;
+      }
+      const sessionIdentity = forcedSessionId || crypto.createHash('sha256')
+        .update(typeof body.user === 'string' ? body.user : transcript.slice(0, 4000))
+        .digest('hex').slice(0, 48);
+      const workspaceRoot = getOpenCodeWorkspaceRoot(sessionIdentity, 'OpenCode');
+      const projectsBefore = inventoryWorkspace(workspaceRoot);
+      const engineeringState = loadEngineeringState(workspaceRoot, sessionIdentity);
+      const latestUserMessage = [...messages].reverse().find((message) => String(message.role || '').toLowerCase() === 'user');
+      const latestUserPrompt = typeof latestUserMessage?.content === 'string'
+        ? latestUserMessage.content
+        : Array.isArray(latestUserMessage?.content)
+          ? latestUserMessage.content.filter((part: any) => part && part.type === 'text').map((part: any) => String(part.text || '')).join('\n')
+          : transcript.slice(-3000);
+      const engineering = buildSoftwareEngineeringContext({
+        root: workspaceRoot,
+        sessionId: sessionIdentity,
+        prompt: latestUserPrompt,
+        state: engineeringState,
+        projects: projectsBefore,
+      });
+      saveEngineeringState(workspaceRoot, engineering.state);
+      const instructions = [
+        'INTEGRAÇÃO OPENCODE + GAMBIARRAFREE:',
+        'Use o agente Build e as ferramentas nativas do OpenCode. OpenCode permanece responsável por planejamento, orquestração de agentes, execução de ferramentas, implementação e verificação.',
+        'Workspace compartilhado com OpenCode, Explorer e editor: ' + workspaceRoot,
+        'A30 fornece somente o contexto autoritativo do projeto ativo e o limite do workspace. Para uma melhoria do projeto existente, não crie uma pasta irmã nem duplique a aplicação.',
+        'Preserve o histórico e as instruções da conversa abaixo. Relate os caminhos reais e somente as verificações que realmente executou.',
+        engineering.context,
+      ].join('\n\n');
+      const prompt = instructions + '\n\n' + transcript.slice(-Math.max(0, 11_500 - instructions.length));
+      const policy = classifyRequestedOperationText(prompt);
+      if (policy.blocked) {
+        res.status(403).json({ error: { message: '[PolicyGate] ' + policy.reason, type: 'policy_error' } });
+        return;
+      }
+      const result = await runGambiarraPrompt({
+        a30SessionId: sessionIdentity,
+        text: prompt,
+        model: selected.providerID + '/' + selected.id,
+        title: 'OpenCode - ' + selected.name,
+        agent: 'build',
+        scope: 'opencode',
+        workspaceRoot,
+      });
+      const projectsAfter = inventoryWorkspace(workspaceRoot);
+      const completedState = finalizeEngineeringState({
+        state: engineering.state,
+        prompt: latestUserPrompt,
+        projectsBefore,
+        projectsAfter,
+      });
+      saveEngineeringState(workspaceRoot, completedState);
+      const completionId = 'chatcmpl-a30-' + crypto.randomUUID();
+      const created = Math.floor(Date.now() / 1000);
+      const responseBody = {
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model: rawModel,
+        choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      };
+      if (body.stream === true) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] }) + '\n\n');
+        const chunks = result.text.match(/[\s\S]{1,700}/g) || [];
+        for (const chunk of chunks) {
+          if (res.writableEnded) break;
+          res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] }) + '\n\n');
+        }
+        res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.json(responseBody);
+    } catch (error) {
+      res.status(502).json({ error: { message: error instanceof Error ? error.message : 'Falha ao executar modelo pelo GambiarraFree.', type: 'server_error' } });
+    }
+  };
+
+  app.get('/api/opencode-gambiarra/:sessionId/v1/models', handleOpenCodeGambiarraModels);
+  app.post('/api/opencode-gambiarra/:sessionId/v1/chat/completions', (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').slice(0, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) {
+      res.status(400).json({ error: { message: 'Identificador de workspace inválido.', type: 'invalid_request_error' } });
+      return;
+    }
+    void handleOpenCodeGambiarraCompletion(req, res, sessionId);
+  });
+
+  app.get('/api/opencode-gambiarra/v1/models', async (req: Request, res: Response) => {
+    if (!authorizeOpenCodeGambiarra(req, res)) return;
+    try {
+      const models = await getGambiarraModels();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        object: 'list',
+        data: models.filter((model) => model.enabled && model.status === 'active').map((model) => ({
+          id: model.providerID + '/' + model.id,
+          object: 'model',
+          created: 0,
+          owned_by: model.providerID,
+        })),
+      });
+    } catch (error) {
+      res.status(503).json({ error: { message: error instanceof Error ? error.message : 'Catálogo Gambiarra indisponível.', type: 'server_error' } });
+    }
+  });
+
+  app.post('/api/opencode-gambiarra/v1/chat/completions', async (req: Request, res: Response) => {
+    if (!authorizeOpenCodeGambiarra(req, res)) return;
+    const body = (req.body || {}) as {
+      model?: unknown;
+      messages?: Array<{ role?: unknown; content?: unknown }>;
+      user?: unknown;
+      stream?: unknown;
+    };
+    try {
+      const rawModel = String(body.model || '').replace(/^a30-gambiarra\//, '');
+      const catalog = await getGambiarraModels();
+      const selected = catalog.find((model) => (model.providerID + '/' + model.id) === rawModel && model.enabled && model.status === 'active');
+      if (!selected) {
+        res.status(400).json({ error: { message: 'Modelo Gambiarra não disponível: ' + rawModel, type: 'invalid_request_error' } });
+        return;
+      }
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const transcript = messages.map((message) => {
+        const role = String(message.role || 'user').toUpperCase().slice(0, 24);
+        const content = typeof message.content === 'string'
+          ? message.content
+          : Array.isArray(message.content)
+            ? message.content.filter((part: any) => part && part.type === 'text').map((part: any) => String(part.text || '')).join('\n')
+            : '';
+        return content ? '[' + role + ']\n' + content : '';
+      }).filter(Boolean).join('\n\n');
+      if (!transcript.trim()) {
+        res.status(400).json({ error: { message: 'A solicitação não contém mensagens textuais.', type: 'invalid_request_error' } });
+        return;
+      }
+      const workspaceRoot = path.join(os.homedir(), 'Documents', 'A30-OpenCode-Workspaces');
+      const instructions = [
+        'INTEGRAÇÃO OPENCODE + GAMBIARRAFREE:',
+        'Você é o agente Build de programação do A30. Execute operações reais de leitura, escrita e shell usando as ferramentas nativas do agente Build.',
+        'Workspace compartilhado com OpenCode: ' + workspaceRoot,
+        'Crie e edite arquivos nesse workspace; não altere a instalação do A30 nem a pasta GambiarraFree.',
+        'Preserve o histórico e as instruções da conversa abaixo. Informe os caminhos reais dos arquivos criados e os testes executados.',
+      ].join('\n\n');
+      const prompt = instructions + '\n\n' + transcript.slice(-Math.max(0, 11_500 - instructions.length));
+      const policy = classifyRequestedOperationText(prompt);
+      if (policy.blocked) {
+        res.status(403).json({ error: { message: '[PolicyGate] ' + policy.reason, type: 'policy_error' } });
+        return;
+      }
+      const firstSystem = messages.find((message) => String(message.role || '').toLowerCase() === 'system')?.content;
+      const firstUser = messages.find((message) => String(message.role || '').toLowerCase() === 'user')?.content;
+      const identitySource = typeof body.user === 'string' && body.user.trim()
+        ? body.user
+        : String(firstSystem || '') + '\n' + String(firstUser || '');
+      const sessionIdentity = crypto.createHash('sha256').update(identitySource).digest('hex').slice(0, 48);
+      const result = await runGambiarraPrompt({
+        a30SessionId: sessionIdentity,
+        text: prompt,
+        model: selected.providerID + '/' + selected.id,
+        title: 'OpenCode - ' + selected.name,
+        agent: 'build',
+        scope: 'opencode',
+        workspaceRoot,
+      });
+      const completionId = 'chatcmpl-a30-' + crypto.randomUUID();
+      const created = Math.floor(Date.now() / 1000);
+      const responseBody = {
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model: rawModel,
+        choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      };
+      if (body.stream === true) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] }) + '\n\n');
+        const chunks = result.text.match(/[\s\S]{1,700}/g) || [];
+        for (const chunk of chunks) {
+          if (res.writableEnded) break;
+          res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] }) + '\n\n');
+        }
+        res.write('data: ' + JSON.stringify({ id: completionId, object: 'chat.completion.chunk', created, model: rawModel, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.json(responseBody);
+    } catch (error) {
+      res.status(502).json({ error: { message: error instanceof Error ? error.message : 'Falha ao executar modelo pelo GambiarraFree.', type: 'server_error' } });
+    }
+  });
+
   // OpenCode is an additional coding engine for Code Studio only; Gambiarra routes remain unchanged.
   app.get('/api/opencode/status', async (req: AuthenticatedRequest, res) => {
     if (!req.sessionConfig) {
       res.status(401).json({ ok: false, error: 'Configure uma sessão A30 antes de acessar o OpenCode.' });
       return;
     }
-    const status = await getOpenCodeStatus();
-    res.status(status.available ? 200 : 503).json({ ok: status.available, status });
+    const sessionId = String(req.query.sessionId || '').slice(0, 128);
+    const projectName = String(req.query.projectName || 'Projeto').slice(0, 90);
+    if (!sessionId) return res.status(400).json({ ok: false, error: 'Identificador da sessão A30 obrigatório.' });
+    const status = await getOpenCodeStatus(sessionId, projectName);
+    res.status(status.available ? 200 : 503).json({ ok: status.available, status, uiAccessToken: getOpenCodeUiAccessToken(), uiPort: OPEN_CODE_UI_PORT });
+  });
+
+  const getOpenCodeWorkspaceInput = (body: any) => ({
+    a30SessionId: String(body?.a30SessionId || '').slice(0, 128),
+    projectName: String(body?.projectName || 'Projeto').slice(0, 90),
+  });
+  app.post('/api/opencode/workspace/list', (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.sessionConfig) return res.status(401).json({ error: 'Sessão A30 não autenticada.' });
+      const input = getOpenCodeWorkspaceInput(req.body);
+      if (!input.a30SessionId) return res.status(400).json({ error: 'Sessão A30 obrigatória.' });
+      return res.json(listOpenCodeWorkspaceFiles({ ...input, directory: String(req.body?.directory || ''), depth: Number(req.body?.depth) || 4 }));
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Falha ao listar workspace OpenCode.' });
+    }
+  });
+  app.post('/api/opencode/workspace/read', (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.sessionConfig) return res.status(401).json({ error: 'Sessão A30 não autenticada.' });
+      const input = getOpenCodeWorkspaceInput(req.body);
+      if (!input.a30SessionId || !req.body?.filePath) return res.status(400).json({ error: 'Sessão e arquivo obrigatórios.' });
+      return res.json(readOpenCodeWorkspaceFile({ ...input, filePath: String(req.body.filePath) }));
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Falha ao ler arquivo OpenCode.' });
+    }
+  });
+  app.post('/api/opencode/workspace/write', (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.sessionConfig) return res.status(401).json({ error: 'Sessão A30 não autenticada.' });
+      const input = getOpenCodeWorkspaceInput(req.body);
+      if (!input.a30SessionId || !req.body?.filePath || typeof req.body?.content !== 'string') return res.status(400).json({ error: 'Sessão, arquivo e conteúdo obrigatórios.' });
+      return res.json(writeOpenCodeWorkspaceFile({ ...input, filePath: String(req.body.filePath), content: req.body.content }));
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Falha ao salvar arquivo OpenCode.' });
+    }
+  });
+  app.post('/api/opencode/workspace/mkdir', (req: AuthenticatedRequest, res) => {
+    try {
+      if (!req.sessionConfig) return res.status(401).json({ error: 'Sessão A30 não autenticada.' });
+      const input = getOpenCodeWorkspaceInput(req.body);
+      if (!input.a30SessionId || !req.body?.directory) return res.status(400).json({ error: 'Sessão e pasta obrigatórias.' });
+      return res.json(createOpenCodeWorkspaceDirectory({ ...input, directory: String(req.body.directory) }));
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Falha ao criar pasta OpenCode.' });
+    }
   });
 
   app.post('/api/opencode/prompt', async (req: AuthenticatedRequest, res) => {
@@ -9296,7 +9620,7 @@ async function startServer() {
       return;
     }
     const body = (req.body || {}) as {
-      prompt?: unknown; projectName?: unknown; language?: unknown;
+      a30SessionId?: unknown; prompt?: unknown; projectName?: unknown; language?: unknown;
       currentFile?: unknown; currentCode?: unknown; projectGoal?: unknown;
     };
     if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
@@ -9305,7 +9629,7 @@ async function startServer() {
     }
     try {
       const result = await runOpenCodePrompt({
-        a30SessionId: req.sessionConfig.id,
+        a30SessionId: typeof body.a30SessionId === 'string' ? body.a30SessionId.slice(0, 128) : req.sessionConfig.id,
         prompt: body.prompt,
         projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
         language: typeof body.language === 'string' ? body.language : undefined,
@@ -15586,6 +15910,33 @@ print(json.dumps({'ok': True, 'targetDir': target, 'extracted': extracted, 'npmI
   }
 
   const httpServer = http.createServer(app);
+  const openCodeUiServer = http.createServer((request, response) => {
+    const requestUrl = new URL(request.url || '/', 'http://localhost');
+    const cookieToken = (request.headers.cookie || '').split(';').map((part) => part.trim()).find((part) => part.startsWith('a30_opencode_ui='))?.slice('a30_opencode_ui='.length) || '';
+    const queryToken = requestUrl.searchParams.get('token') || '';
+    const suppliedToken = queryToken || cookieToken;
+    if (!suppliedToken || suppliedToken !== getOpenCodeUiAccessToken()) {
+      response.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      response.end('Acesso ao painel OpenCode n?o autorizado. Abra o painel pela aba Gerar C?digo do A30.');
+      return;
+    }
+    if (queryToken) {
+      response.setHeader('Set-Cookie', `a30_opencode_ui=${getOpenCodeUiAccessToken()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600`);
+      requestUrl.searchParams.delete('token');
+    }
+    request.url = `${requestUrl.pathname}${requestUrl.search}`;
+    openCodeUiProxy.web(request, response, { target: 'http://127.0.0.1:4097', headers: { Authorization: getOpenCodeProxyAuthorization() } });
+  });
+  openCodeUiServer.on('upgrade', (request, socket, head) => {
+    const cookieToken = (request.headers.cookie || '').split(';').map((part) => part.trim()).find((part) => part.startsWith('a30_opencode_ui='))?.slice('a30_opencode_ui='.length) || '';
+    if (!cookieToken || cookieToken !== getOpenCodeUiAccessToken()) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    openCodeUiProxy.ws(request, socket, head, { target: 'ws://127.0.0.1:4097', headers: { Authorization: getOpenCodeProxyAuthorization() } });
+  });
+  openCodeUiServer.on('error', (error) => console.error('[OpenCode UI proxy]', error));
   const wss = new WebSocketServer({ noServer: true });
   const wssGeminiLive = createGeminiLiveWss({
     getSessionHostSummary: async (sessionId: string) => {
@@ -15991,6 +16342,10 @@ print(json.dumps({'ok': True, 'targetDir': target, 'extracted': extracted, 'npmI
         }
       }
     });
+  });
+
+  openCodeUiServer.listen(OPEN_CODE_UI_PORT, '0.0.0.0', () => {
+    console.log(`OpenCode visual UI proxy listening on http://0.0.0.0:${OPEN_CODE_UI_PORT}`);
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {

@@ -1994,10 +1994,30 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getOpenCodeStatus: () =>
-    requestJson<{ ok: boolean; status: { available: boolean; version?: string; workspaceRoot: string; providers?: Array<{ id: string; name: string; models: string[] }>; agents?: Array<{ name: string; description?: string; mode?: string }>; error?: string } }>('/api/opencode/status'),
+  getOpenCodeStatus: (a30SessionId: string, projectName: string) =>
+    requestJson<{ ok: boolean; uiAccessToken: string; uiPort: number; status: { available: boolean; version?: string; workspaceRoot: string; providers?: Array<{ id: string; name: string; models: string[] }>; agents?: Array<{ name: string; description?: string; mode?: string }>; error?: string } }>('/api/opencode/status?sessionId=' + encodeURIComponent(a30SessionId) + '&projectName=' + encodeURIComponent(projectName)),
 
-  runOpenCodePrompt: (payload: { prompt: string; projectName?: string; language?: string; currentFile?: string; currentCode?: string; projectGoal?: string }) =>
+  listOpenCodeFiles: (a30SessionId: string, projectName: string, directory: string, depth = 4) =>
+    requestJson<{ itens: Array<{ tipo: 'dir' | 'file'; caminho: string; relativo: string }>; root: string }>('/api/opencode/workspace/list', {
+      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, directory, depth }),
+    }),
+
+  readOpenCodeFile: (a30SessionId: string, projectName: string, filePath: string) =>
+    requestJson<{ conteudo: string; caminho: string }>('/api/opencode/workspace/read', {
+      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, filePath }),
+    }),
+
+  writeOpenCodeFile: (a30SessionId: string, projectName: string, filePath: string, content: string) =>
+    requestJson<{ caminho: string; bytes: number }>('/api/opencode/workspace/write', {
+      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, filePath, content }),
+    }),
+
+  createOpenCodeDirectory: (a30SessionId: string, projectName: string, directory: string) =>
+    requestJson<{ caminho: string }>('/api/opencode/workspace/mkdir', {
+      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, directory }),
+    }),
+
+  runOpenCodePrompt: (payload: { a30SessionId: string; prompt: string; projectName?: string; language?: string; currentFile?: string; currentCode?: string; projectGoal?: string }) =>
     requestJson<{ ok: boolean; result: { sessionId: string; text: string; workspaceRoot: string; model?: string } }>('/api/opencode/prompt', {
       method: 'POST',
       body: JSON.stringify(payload),

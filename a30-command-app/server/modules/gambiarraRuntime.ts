@@ -40,6 +40,7 @@ export interface GambiarraPromptInput {
   title?: string;
   agent?: string;
   scope?: string;
+  workspaceRoot?: string;
 }
 
 export interface GambiarraToolStep {
@@ -63,9 +64,17 @@ export interface GambiarraPromptResult {
 const MAX_PROMPT_LENGTH = 12_000;
 const MAX_CLI_ARGUMENT_CHARS = 24_000;
 const CLI_TIMEOUT_MS = 120_000;
+// Agent execution can outlive short metadata/API calls.
+const CLI_WAIT_TIMEOUT_MS = 15 * 60_000;
 const API_MAX_BUFFER = 12 * 1024 * 1024;
 const SESSION_MAP_FILE = path.resolve(process.cwd(), '.a30_gambiarra_sessions.json');
+const PENDING_SESSION_FILE = SESSION_MAP_FILE + '.pending.json';
 const WORKSPACE_BASE = path.resolve(process.env.A30_GAMBIARRA_WORKSPACE_ROOT || path.join(os.homedir(), 'Documents', 'A30-Gambiarra-Workspaces'));
+
+// Serialize transactions per provider session and coalesce identical in-flight requests.
+const sessionPromptTails = new Map<string, Promise<void>>();
+const inFlightSessionPrompts = new Map<string, Promise<GambiarraPromptResult>>();
+const pendingSessionPrompts = new Map<string, { requestFingerprint: string; promptStartedAt: number }>(Object.entries(loadPendingSessionPrompts()));
 
 function buildGambiarraSessionPermissions() {
   return [
@@ -144,6 +153,34 @@ export function resolveGambiarraCliPath(): string {
   return found;
 }
 
+function loadPendingSessionPrompts(): Record<string, { requestFingerprint: string; promptStartedAt: number }> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PENDING_SESSION_FILE, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, { requestFingerprint: string; promptStartedAt: number }> = {};
+    for (const [sessionId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId) || !value || typeof value !== 'object') continue;
+      const item = value as Record<string, unknown>;
+      const requestFingerprint = String(item.requestFingerprint || '');
+      const promptStartedAt = Number(item.promptStartedAt || 0);
+      if (/^[a-f0-9]{64}$/.test(requestFingerprint) && Number.isFinite(promptStartedAt) && promptStartedAt > 0) {
+        result[sessionId] = { requestFingerprint, promptStartedAt };
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function persistPendingSessionPrompts(): void {
+  const tempPath = PENDING_SESSION_FILE + '.tmp';
+  fs.writeFileSync(tempPath, JSON.stringify(Object.fromEntries(pendingSessionPrompts), null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(tempPath, PENDING_SESSION_FILE);
+}
 export function parseGambiarraModelRef(raw: string): { providerID: string; id: string } | null {
   const value = String(raw || '').trim();
   const slash = value.indexOf('/');
@@ -165,9 +202,14 @@ function sanitizeGambiarraToolTraceValue(value: unknown, key = '', depth = 0): u
 export function extractGambiarraAssistantText(response: unknown, sinceTimestamp = 0): { text: string; finish?: string; toolSteps: GambiarraToolStep[] } {
   const envelope = response && typeof response === 'object' ? (response as GambiarraApiEnvelope) : {};
   const messages = Array.isArray(envelope.data) ? envelope.data : [];
-  const assistantMessages = messages.filter(
-    (message) => message && typeof message === 'object' && (message as Record<string, unknown>).type === 'assistant'
-  ) as Array<Record<string, unknown>>;
+  const assistantMessages = messages.filter((message) => {
+    if (!message || typeof message !== 'object') return false;
+    const item = message as Record<string, unknown>;
+    if (item.type !== 'assistant') return false;
+    if (sinceTimestamp <= 0) return true;
+    const createdAt = Number((item.time as Record<string, unknown> | undefined)?.created || 0);
+    return createdAt >= sinceTimestamp;
+  }) as Array<Record<string, unknown>>;
 
   // Gambiarra's /message endpoint returns items newest-first. Select by the
   // provider timestamp, not array position, because API ordering can vary.
@@ -226,8 +268,13 @@ function runCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
       },
       (error, stdout, stderr) => {
         if (error) {
+          const processError = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+          const timedOut = processError.killed === true || processError.code === 'ETIMEDOUT';
           const detail = String(stderr || stdout || error.message || 'Falha ao executar Gambiarra CLI.').trim();
-          reject(new Error(detail.slice(0, 1200)));
+          const message = timedOut
+            ? 'GAMBIARRA_CLI_TIMEOUT: a operação ' + args.slice(0, 3).join(' ') + ' excedeu ' + Math.ceil(timeoutMs / 1000) + ' segundos. A sessão foi preservada; verifique a execução antes de reenviar.'
+            : detail.slice(0, 1200);
+          reject(new Error(message, { cause: error }));
           return;
         }
         resolve(String(stdout || '').trim());
@@ -236,10 +283,10 @@ function runCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
   });
 }
 
-async function apiRequest<T = unknown>(method: ApiMethod, endpoint: string, body?: unknown): Promise<T> {
+async function apiRequest<T = unknown>(method: ApiMethod, endpoint: string, body?: unknown, timeoutMs = CLI_TIMEOUT_MS): Promise<T> {
   const args = ['api', method, endpoint];
   if (body !== undefined) args.push('--data', JSON.stringify(body));
-  const raw = await runCli(args);
+  const raw = await runCli(args, timeoutMs);
   if (!raw) return null as T;
   try {
     return JSON.parse(raw) as T;
@@ -308,7 +355,7 @@ export async function getGambiarraRuntimeStatus(): Promise<GambiarraRuntimeStatu
   };
 }
 
-export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<GambiarraPromptResult> {
+async function runGambiarraPromptInternal(input: GambiarraPromptInput): Promise<GambiarraPromptResult> {
   const text = String(input.text || '').trim();
   if (!text) throw new Error('Informe uma mensagem para o Gambiarra.');
   if (text.length > MAX_PROMPT_LENGTH) throw new Error(`A mensagem excede o limite de ${MAX_PROMPT_LENGTH} caracteres.`);
@@ -323,13 +370,19 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
   const sessionMap = loadSessionMap();
   const safeScope = String(input.scope || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32) || 'default';
   const sessionFingerprint = createHash('sha256').update(a30SessionId + ':' + safeScope).digest('hex').slice(0, 16);
-  const workspaceRoot = path.join(WORKSPACE_BASE, safeScope, sessionFingerprint);
+  const defaultWorkspaceRoot = path.join(WORKSPACE_BASE, safeScope, sessionFingerprint);
+  const openCodeWorkspaceBase = path.resolve(os.homedir(), 'Documents', 'A30-OpenCode-Workspaces');
+  const workspaceRoot = input.workspaceRoot ? path.resolve(input.workspaceRoot) : defaultWorkspaceRoot;
+  if (input.workspaceRoot) {
+    const relative = path.relative(openCodeWorkspaceBase, workspaceRoot);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+      throw new Error('Workspace externo ao diretório autorizado do OpenCode.');
+    }
+  }
   fs.mkdirSync(workspaceRoot, { recursive: true });
   const sessionKey = sessionFingerprint + ':' + safeScope + ':rw-build-v1';
   let sessionId = sessionMap[sessionKey] || '';
-  if (sessionId && modelRef) {
-    await apiRequest('POST', `/api/session/${encodeURIComponent(sessionId)}/model`, { model: modelRef });
-  }
+
   if (!sessionId) {
     const sessionBody: Record<string, unknown> = {
       title: String(input.title || 'A30 + Gambiarra').slice(0, 120),
@@ -349,12 +402,35 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
   }
 
   const safeSessionId = encodeURIComponent(sessionId);
-  const promptStartedAt = Date.now();
-  await apiRequest('POST', `/api/session/${safeSessionId}/prompt`, { text });
-  await apiRequest('POST', `/api/experimental/session/${safeSessionId}/wait`);
+  const requestFingerprint = createHash('sha256').update(JSON.stringify([
+    text,
+    String(input.model || ''),
+    String(input.workspaceRoot || ''),
+  ])).digest('hex');
+  const pendingPrompt = pendingSessionPrompts.get(sessionId);
+  let promptStartedAt: number;
+  if (pendingPrompt) {
+    if (pendingPrompt.requestFingerprint !== requestFingerprint) {
+      throw new Error('GAMBIARRA_SESSION_BUSY: existe uma tarefa anterior cuja conclusão ainda não foi confirmada. Aguarde ou recupere a sessão antes de enviar outra solicitação.');
+    }
+    // The prompt was already accepted; resume waiting instead of submitting it twice.
+    promptStartedAt = pendingPrompt.promptStartedAt;
+  } else {
+    if (modelRef) {
+      await apiRequest('POST', '/api/session/' + safeSessionId + '/model', { model: modelRef });
+    }
+    promptStartedAt = Date.now();
+    // Record before submission: a client-side timeout must never trigger a blind duplicate.
+    pendingSessionPrompts.set(sessionId, { requestFingerprint, promptStartedAt });
+    persistPendingSessionPrompts();
+    await apiRequest('POST', '/api/session/' + safeSessionId + '/prompt', { text });
+  }
+  await apiRequest('POST', '/api/experimental/session/' + safeSessionId + '/wait', undefined, CLI_WAIT_TIMEOUT_MS);
   const messages = await apiRequest(`GET` as ApiMethod, `/api/session/${safeSessionId}/message`);
   const result = extractGambiarraAssistantText(messages, promptStartedAt - 1000);
   if (!result.text) throw new Error('A sessão do Gambiarra terminou sem uma resposta textual do agente.');
+  pendingSessionPrompts.delete(sessionId);
+  persistPendingSessionPrompts();
 
   return {
     sessionId,
@@ -364,4 +440,36 @@ export async function runGambiarraPrompt(input: GambiarraPromptInput): Promise<G
     workspaceRoot,
     toolSteps: result.toolSteps,
   };
+}
+/**
+ * Treat model selection, prompt submission, completion wait and response
+ * retrieval as one serialized transaction for each Gambiarra session.
+ * Identical concurrent retries share one promise and cannot submit twice.
+ */
+export function runGambiarraPrompt(input: GambiarraPromptInput): Promise<GambiarraPromptResult> {
+  const a30SessionId = String(input.a30SessionId || '').trim();
+  const safeScope = String(input.scope || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32) || 'default';
+  const sessionKey = createHash('sha256').update(a30SessionId + ':' + safeScope).digest('hex');
+  const requestFingerprint = createHash('sha256').update(JSON.stringify([
+    String(input.text || '').trim(),
+    String(input.model || ''),
+    String(input.workspaceRoot || ''),
+  ])).digest('hex');
+  const requestKey = sessionKey + ':' + requestFingerprint;
+  const existing = inFlightSessionPrompts.get(requestKey);
+  if (existing) return existing;
+  const previous = sessionPromptTails.get(sessionKey) || Promise.resolve();
+  const execution = previous.catch(() => undefined).then(() => runGambiarraPromptInternal(input));
+  let tracked!: Promise<GambiarraPromptResult>;
+  tracked = execution.finally(() => {
+    if (inFlightSessionPrompts.get(requestKey) === tracked) inFlightSessionPrompts.delete(requestKey);
+  });
+  inFlightSessionPrompts.set(requestKey, tracked);
+  const tail = tracked.then(() => undefined, () => undefined);
+  sessionPromptTails.set(sessionKey, tail);
+  void tracked.then(
+    () => { if (sessionPromptTails.get(sessionKey) === tail) sessionPromptTails.delete(sessionKey); },
+    () => { if (sessionPromptTails.get(sessionKey) === tail) sessionPromptTails.delete(sessionKey); },
+  );
+  return tracked;
 }

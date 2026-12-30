@@ -137,3 +137,13 @@ test('keeps default Gambiarra CLI payloads below the Windows process argument li
   assert.match(prompt, /MODO DE INTEGRAÇÃO A30/);
   assert.match(prompt, /Responda considerando o contexto/);
 });
+test('does not reuse an assistant answer from before the current prompt', () => {
+  const result = extractGambiarraAssistantText({
+    data: [
+      { type: 'assistant', time: { created: 100 }, finish: 'stop', content: [{ type: 'text', text: 'Resposta antiga' }] },
+    ],
+  }, 150);
+  assert.equal(result.text, '');
+  assert.equal(result.finish, undefined);
+  assert.deepEqual(result.toolSteps, []);
+});

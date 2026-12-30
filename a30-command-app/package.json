@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit",
     "sync:host": "node scripts/sync-host-scripts.mjs",
     "sync:host:check": "node scripts/sync-host-scripts.mjs --check",
-    "test": "tsx --test --test-concurrency=1 tests/smoke.test.ts tests/upgrades.test.ts tests/evolution.test.ts tests/imageValidation.test.ts tests/hostScriptsSync.test.ts tests/codeKnowledgeGraph.test.ts tests/superpowersMethodology.test.ts tests/agentCore.test.ts tests/agentCapabilityRouting.test.ts tests/modelIdentity.test.ts tests/eccEngineering.test.ts tests/serverDiagnostics.test.ts tests/agentResponseQuality.test.ts tests/priorImageContext.test.ts tests/gambiarraRuntime.test.ts tests/gambiarraBridge.test.ts"
+    "test": "tsx --test --test-concurrency=1 tests/smoke.test.ts tests/upgrades.test.ts tests/evolution.test.ts tests/imageValidation.test.ts tests/hostScriptsSync.test.ts tests/codeKnowledgeGraph.test.ts tests/superpowersMethodology.test.ts tests/agentCore.test.ts tests/agentCapabilityRouting.test.ts tests/modelIdentity.test.ts tests/eccEngineering.test.ts tests/serverDiagnostics.test.ts tests/agentResponseQuality.test.ts tests/priorImageContext.test.ts tests/gambiarraRuntime.test.ts tests/softwareEngineeringOrchestrator.test.ts tests/gambiarraBridge.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -24,6 +24,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^13.5.1",
+    "http-proxy": "^1.18.1",
     "lucide-react": "^0.546.0",
     "motion": "^15.0.3",
     "react": "^19.0.1",
@@ -33,6 +34,7 @@
   },
   "devDependencies": {
     "@types/express": "^4.17.21",
+    "@types/http-proxy": "^1.17.17",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
