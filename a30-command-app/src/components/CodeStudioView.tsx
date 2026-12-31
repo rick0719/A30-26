@@ -1,5 +1,25 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SuperAgentInlineDrawer } from './SuperAgentInlineDrawer';
+import { CodeEngineHeaderBar, buildOpenCodeUiUrl } from './code/CodeEngineHeaderBar';
+import { OpenCodeVisualPanel, type OpenCodeAgentMode } from './code/OpenCodeVisualPanel';
+import {
+  CodeWorkspaceStatsBar,
+  type WorkspaceGraphifyBadge,
+  type WorkspaceStatsSnapshot,
+} from './code/CodeWorkspaceStatsBar';
+import { WorkspaceTreeExplorer } from './code/WorkspaceTreeExplorer';
+import { useVisibilityPolling } from '../lib/useVisibilityPolling';
+import {
+  extractPathsFromToolStep,
+  filterNoiseItems,
+  getAncestorRelativeDirs,
+  getRelativeTreePath,
+  joinWorkspacePath,
+  listProjectFolders,
+  normalizeTreePath,
+  scopeItemsToProject,
+  type FileChangeMarker,
+} from '../lib/workspaceTree';
 import {
   Bot,
   Check,
@@ -10,10 +30,7 @@ import {
   Download,
   Edit3,
   Eye,
-  FileCode,
-  FilePlus2,
   FolderOpen,
-  FolderPlus,
   Globe,
   Layers,
   Link2,
@@ -51,6 +68,7 @@ import {
   toApiChatMessages,
 } from './ChatAttachmentControls';
 import {
+  NVIDIA_MODELS,
   type A30Skill,
   type ChatAttachment,
   type ChatMessage,
@@ -80,14 +98,27 @@ interface CodeStudioViewProps {
 }
 
 const TEMPLATES = [
-  'PÃ¡gina Web / App HTML + CSS + JS',
+  'Página Web / App HTML + CSS + JS',
   'Plugin Python A30',
   'Script Bash Root',
-  'AutomaÃ§Ã£o Web (Playwright / Selenium)',
-  'ServiÃ§o Node.js / TypeScript',
-  'UtilitÃ¡rio Alta Performance (Go)',
+  'Automação Web (Playwright / Selenium)',
+  'Serviço Node.js / TypeScript',
+  'Utilitário Alta Performance (Go)',
   'Esquema / Query SQLite',
-  'UtilitÃ¡rio Livre',
+  'Utilitário Livre',
+];
+
+const LANGUAGE_OPTIONS: Array<{ value: CodeLanguage; label: string; hint: string }> = [
+  { value: 'auto', label: 'Auto (Engenheiro Sênior escolhe)', hint: 'Seleciona a melhor linguagem e arquitetura para o projeto' },
+  { value: 'html', label: 'HTML5 · Páginas & Interfaces Web', hint: 'Páginas de login, dashboards, landing pages e Web Apps' },
+  { value: 'css', label: 'CSS3 · Estilos & Layouts', hint: 'Folhas de estilo modernas e responsivas' },
+  { value: 'python', label: 'Python · Automação, APIs & IA', hint: 'Scraping, FastAPI, plugins A30, dados e orquestração' },
+  { value: 'javascript', label: 'JavaScript · Web & Node.js', hint: 'Interatividade frontend e servidores Node.js' },
+  { value: 'typescript', label: 'TypeScript · Async & APIs', hint: 'Proxies, WebSockets, SSE e serviços Node' },
+  { value: 'bash', label: 'Bash · Root & Android', hint: 'Termux, su, uiautomator, dumpsys e rede' },
+  { value: 'go', label: 'Go · Alta Performance', hint: 'Binários rápidos, scanners e workers concorrentes' },
+  { value: 'sql', label: 'SQL · SQLite WAL', hint: 'Tabelas, índices e consultas analíticas' },
+  { value: 'json', label: 'JSON · Configuração', hint: 'Manifestos de tools e configurações estruturadas' },
 ];
 
 function buildDynamicNextSteps(params: {
@@ -110,7 +141,7 @@ function buildDynamicNextSteps(params: {
 
   const dynamic: string[] = [];
   if (codeBuffer.lastRunError) {
-    dynamic.push('Corrigir o erro da Ãºltima execuÃ§Ã£o e testar novamente');
+    dynamic.push('Corrigir o erro da última execução e testar novamente');
   }
 
   const htmlFile = hostFiles.find((f) => f.tipo === 'file' && /\.html?$/i.test(f.caminho));
@@ -122,27 +153,27 @@ function buildDynamicNextSteps(params: {
 
   if (isEditingHtml || htmlFile) {
     if (!previewServerUrl) {
-      dynamic.push('Criar um servidor local para testar a pÃ¡gina no Navegador IA');
+      dynamic.push('Criar um servidor local para testar a página no Navegador IA');
     } else {
-      dynamic.push('Extrair dados estruturados (tÃ­tulos, preÃ§os e links) desta pÃ¡gina');
+      dynamic.push('Extrair dados estruturados (títulos, preços e links) desta página');
     }
-    dynamic.push('Melhorar o layout responsivo e adicionar novas seÃ§Ãµes neste HTML');
+    dynamic.push('Melhorar o layout responsivo e adicionar novas seções neste HTML');
   }
 
   if (chatMessages.length === 0) {
     return [
       `Crie um painel web completo (HTML/CSS/JS) na pasta ${workspaceRoot}`,
-      `Pesquise APIs e boas prÃ¡ticas na web para o projeto ${sessionName}`,
+      `Pesquise APIs e boas práticas na web para o projeto ${sessionName}`,
       'Organize o projeto em subpastas e crie o arquivo principal com testes',
     ];
   }
 
   if (!isEditingHtml && !htmlFile) {
-    dynamic.push('Executar e validar o cÃ³digo atual no Termux');
+    dynamic.push('Executar e validar o código atual no Termux');
     dynamic.push('Criar subpastas e modularizar este projeto em arquivos separados');
   }
 
-  dynamic.push('Pesquisar melhorias na web/GitHub e evoluir o cÃ³digo atual');
+  dynamic.push('Pesquisar melhorias na web/GitHub e evoluir o código atual');
   return [...new Set(dynamic)].slice(0, 4);
 }
 
@@ -162,6 +193,15 @@ function resolveSessionWorkspaceRoot(sess: CodeSessionRecord): string {
     return sess.workspaceRoot.trim();
   }
   return `~/agente_a30/workspaces/${slugifySessionFile(sess.name)}`;
+}
+
+function splitWorkspaceContainerAndProject(rawPath: string): { container: string; project: string } {
+  const clean = String(rawPath || '').trim().replace(/[\\/]+$/, '');
+  const match = clean.match(/^(.*?A30-OpenCode-Workspaces)(?:[\\/]([^\\/]+))?(?:[\\/].*)?$/i);
+  if (match) {
+    return { container: match[1], project: match[2] || '' };
+  }
+  return { container: clean, project: '' };
 }
 
 function detectLangFromPath(caminho: string): CodeBuffer['language'] {
@@ -198,7 +238,7 @@ function assembleHtmlPreviewDoc(
   fileCache: Record<string, string>
 ): string {
   if (!htmlContent.trim()) {
-    return '<!DOCTYPE html><html lang="pt-BR"><body style="background:#05080c;color:#94a3b8;font-family:system-ui,sans-serif;padding:24px;text-align:center;"><h3>Nenhum arquivo HTML aberto</h3><p>PeÃ§a ao Engenheiro IA para criar uma pÃ¡gina HTML ou abra um arquivo .html para visualizar aqui.</p></body></html>';
+    return '<!DOCTYPE html><html lang="pt-BR"><body style="background:#05080c;color:#94a3b8;font-family:system-ui,sans-serif;padding:24px;text-align:center;"><h3>Nenhum arquivo HTML aberto</h3><p>Peça ao Engenheiro IA para criar uma página HTML ou abra um arquivo .html para visualizar aqui.</p></body></html>';
   }
 
   const baseDir = activeFilePath.includes('/')
@@ -247,7 +287,7 @@ export function createEmptyCodeSession(
   const workspaceRoot = `~/agente_a30/workspaces/${slug}`;
   return {
     id: crypto.randomUUID(),
-    name: name.trim() || 'Nova SessÃ£o',
+    name: name.trim() || 'Nova Sessão',
     workspaceRoot,
     template: TEMPLATES[0],
     requestedLang: 'auto',
@@ -256,7 +296,7 @@ export function createEmptyCodeSession(
     codeBuffer: {
       filePath: `${workspaceRoot}/main.py`,
       language: 'python',
-      content: `#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n"""\nWorkspace: ${name.trim() || 'Nova SessÃ£o'}\n"""\n\ndef executar():\n    print("Workspace ${name.trim() || 'Nova SessÃ£o'} pronto no hospedeiro A30.")\n\nif __name__ == "__main__":\n    executar()\n`,
+      content: `#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n"""\nWorkspace: ${name.trim() || 'Nova Sessão'}\n"""\n\ndef executar():\n    print("Workspace ${name.trim() || 'Nova Sessão'} pronto no hospedeiro A30.")\n\nif __name__ == "__main__":\n    executar()\n`,
       projectGoal: '',
       linkedFiles: [],
       history: [],
@@ -298,10 +338,73 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const terminalLog = activeSession.terminalLog;
   const chatMessages = activeSession.chatMessages || [];
   const template = activeSession.template || TEMPLATES[0];
-  const requestedLang = 'auto';
+  const requestedLang = activeSession.requestedLang || 'auto';
   const model = selectedModel;
   const explanation = activeSession.explanation || '';
   const autoHealEnabled = activeSession.autoHealEnabled !== false;
+
+  const OPENCODE_DEFAULT_ROOT = '~/Documents/A30-OpenCode-Workspaces';
+  const [codeEngine, setCodeEngine] = useState<'a30' | 'opencode'>('opencode');
+  const [openCodeAgentMode, setOpenCodeAgentMode] = useState<OpenCodeAgentMode>('build');
+  const [openCodeWorkspace, setOpenCodeWorkspace] = useState(OPENCODE_DEFAULT_ROOT);
+  const [openCodeUiUrl, setOpenCodeUiUrl] = useState('');
+  const [openCodeModelCount, setOpenCodeModelCount] = useState(0);
+  const [openCodeTransport, setOpenCodeTransport] = useState<'local' | 'remote-gambiarra' | undefined>(undefined);
+  const [remoteWorkspaceStats, setRemoteWorkspaceStats] = useState<WorkspaceStatsSnapshot | null>(null);
+  const [graphifyStats, setGraphifyStats] = useState<WorkspaceGraphifyBadge | null>(null);
+  const [graphifyLoading, setGraphifyLoading] = useState(false);
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
+  const [fileMarkers, setFileMarkers] = useState<Record<string, FileChangeMarker>>({});
+  const [selectedProject, setSelectedProject] = useState('');
+  const [showHiddenFiles, setShowHiddenFiles] = useState(false);
+  // Container root holds all projects in OpenCode mode (e.g. C:\Users\...\A30-OpenCode-Workspaces).
+  // activeWorkspaceRoot narrows down to the active project subfolder below hostFiles declaration.
+  const openCodeContainerRoot =
+    codeEngine === 'opencode' ? openCodeWorkspace || OPENCODE_DEFAULT_ROOT : sessionWorkspaceRoot;
+  // Use the local container OpenCode FS only when running locally (Windows localhost:3000) or without a remote PC host.
+  // When running in the cloud against a connected Windows PC (GambiarraFree), read/write directly on the Windows host!
+  const useOpenCodeLocalFs =
+    codeEngine === 'opencode' &&
+    Boolean(openCodeWorkspace) &&
+    (openCodeTransport === 'local' || !hostStatus.online);
+  const knownFilesRef = useRef<Set<string>>(new Set());
+  const hasLoadedInitialTreeRef = useRef(false);
+  const openFileRef = useRef<(caminho: string) => Promise<void>>(async () => undefined);
+  const pollCancelRef = useRef(false);
+
+  const connectOpenCode = useCallback(async () => {
+    try {
+      const response = await api.getOpenCodeStatus(activeSession.id, activeSession.name);
+      const { container, project } = splitWorkspaceContainerAndProject(response.status.workspaceRoot);
+      setOpenCodeWorkspace(container || response.status.workspaceRoot);
+      if (project) setSelectedProject((prev) => prev || project);
+      const url = buildOpenCodeUiUrl(
+        response.status.workspaceRoot,
+        response.uiPort,
+        response.uiAccessToken
+      );
+      setOpenCodeUiUrl(url);
+      setOpenCodeTransport(response.status.transport);
+      const modelCount = (response.status.providers || []).reduce(
+        (total, provider) => total + provider.models.length,
+        0
+      );
+      setOpenCodeModelCount(modelCount);
+      setStatusMessage(
+        modelCount > 0
+          ? `OpenCode conectado: ${modelCount} modelos disponíveis.`
+          : 'Painel OpenCode carregado. Configure um provedor ou conecte o PC Windows.'
+      );
+    } catch (error) {
+      setOpenCodeUiUrl('');
+      setStatusMessage(`OpenCode indisponível: ${(error as Error).message}`);
+    }
+  }, [activeSession.id, activeSession.name]);
+
+  // Open the official OpenCode visual panel automatically when entering Code Studio.
+  useEffect(() => {
+    void connectOpenCode();
+  }, [connectOpenCode]);
 
   const [prompt, setPrompt] = useState('');
   const [bypassCache, setBypassCache] = useState(false);
@@ -316,30 +419,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const [copied, setCopied] = useState(false);
   const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [codeEngine, setCodeEngine] = useState<'a30' | 'opencode'>('opencode');
-  const [openCodeWorkspace, setOpenCodeWorkspace] = useState('');
-  const [openCodeUiUrl, setOpenCodeUiUrl] = useState('');
-  const [openCodeModelCount, setOpenCodeModelCount] = useState(0);
-  const editorDiskContentRef = useRef<{ sessionId: string; path: string; content: string } | null>(null);
-  const activeWorkspaceRoot = codeEngine === 'opencode' && openCodeWorkspace ? openCodeWorkspace : sessionWorkspaceRoot;
 
-  // Open the official OpenCode UI automatically when entering Code Studio.
-  useEffect(() => {
-    let cancelled = false;
-    void api.getOpenCodeStatus(activeSession.id, activeSession.name).then((response) => {
-      if (cancelled) return;
-      setOpenCodeWorkspace(response.status.workspaceRoot);
-      setOpenCodeUiUrl(window.location.protocol + '//' + window.location.hostname + ':' + response.uiPort + '/?directory=' + encodeURIComponent(response.status.workspaceRoot) + '&token=' + encodeURIComponent(response.uiAccessToken));
-      const modelCount = (response.status.providers || []).reduce((total, provider) => total + provider.models.length, 0);
-      setOpenCodeModelCount(modelCount);
-      setStatusMessage(modelCount > 0
-        ? `OpenCode conectado: ${modelCount} modelos disponÃ­veis.`
-        : 'Painel OpenCode carregado. Para gerar cÃ³digo, configure um provedor em OpenCode Auth.');
-    }).catch((error) => {
-      if (!cancelled) setStatusMessage(`OpenCode indisponÃ­vel: ${(error as Error).message}`);
-    });
-    return () => { cancelled = true; };
-  }, [activeSession.id, activeSession.name]);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [attProcessing, setAttProcessing] = useState(false);
   const [attError, setAttError] = useState<string | null>(null);
@@ -356,7 +436,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           setPendingAttachments((prev) => [...prev, ...res.attachments].slice(0, 5));
         }
         if (res.errors.length > 0) {
-          setAttError(res.errors.join(' Â· '));
+          setAttError(res.errors.join(' · '));
         }
       } finally {
         setAttProcessing(false);
@@ -423,6 +503,117 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   const [showNewItemForm, setShowNewItemForm] = useState<'file' | 'folder' | null>(null);
   const [newItemPath, setNewItemPath] = useState('');
 
+  // Project-level scoping: isolate Explorer, Stats Bar, Graphify, and OpenCode prompts to one active project
+  const projectFolders = useMemo(
+    () => (codeEngine === 'opencode' ? listProjectFolders(hostFiles, openCodeContainerRoot) : []),
+    [codeEngine, hostFiles, openCodeContainerRoot]
+  );
+
+  const resolvedProject = useMemo(() => {
+    if (codeEngine !== 'opencode') return '';
+    if (selectedProject === '__ALL__') return '';
+    if (selectedProject && projectFolders.includes(selectedProject)) return selectedProject;
+    try {
+      const saved = window.localStorage.getItem(`a30_active_project_${activeSession.id}`);
+      if (saved === '__ALL__') return '';
+      if (saved && projectFolders.includes(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    const activeFileNorm = normalizeTreePath(codeBuffer.filePath).toLowerCase();
+    const containerNorm = normalizeTreePath(openCodeContainerRoot).toLowerCase();
+    if (containerNorm && activeFileNorm.startsWith(containerNorm + '/')) {
+      const firstSeg = activeFileNorm.slice(containerNorm.length + 1).split('/')[0];
+      const matchFromFile = projectFolders.find((p) => p.toLowerCase() === firstSeg);
+      if (matchFromFile) return matchFromFile;
+    }
+    const sessionSlug = slugifySessionFile(activeSession.name);
+    const slugDash = sessionSlug.replace(/_/g, '-');
+    const matchFromName = projectFolders.find((p) => {
+      const low = p.toLowerCase();
+      return low === sessionSlug || low === slugDash || (sessionSlug.length >= 4 && low.includes(sessionSlug));
+    });
+    if (matchFromName) return matchFromName;
+    return projectFolders[0] || '';
+  }, [activeSession.id, activeSession.name, codeBuffer.filePath, codeEngine, openCodeContainerRoot, projectFolders, selectedProject]);
+
+  const activeWorkspaceRoot = useMemo(
+    () =>
+      codeEngine === 'opencode' && resolvedProject
+        ? joinWorkspacePath(openCodeContainerRoot, resolvedProject)
+        : openCodeContainerRoot,
+    [codeEngine, openCodeContainerRoot, resolvedProject]
+  );
+
+  const rawScopedFiles = useMemo(
+    () =>
+      codeEngine === 'opencode' && resolvedProject
+        ? scopeItemsToProject(hostFiles, openCodeContainerRoot, resolvedProject)
+        : hostFiles,
+    [codeEngine, hostFiles, openCodeContainerRoot, resolvedProject]
+  );
+
+  const cleanScopedFiles = useMemo(
+    () => filterNoiseItems(rawScopedFiles, activeWorkspaceRoot),
+    [activeWorkspaceRoot, rawScopedFiles]
+  );
+
+  const visibleExplorerFiles = showHiddenFiles ? rawScopedFiles : cleanScopedFiles;
+  const hiddenCount = Math.max(0, rawScopedFiles.length - cleanScopedFiles.length);
+
+  const handleSelectProject = useCallback(
+    (nextProj: string) => {
+      setSelectedProject(nextProj);
+      try {
+        window.localStorage.setItem(`a30_active_project_${activeSession.id}`, nextProj);
+      } catch {
+        // ignore storage errors
+      }
+      setExpandedDirs(new Set());
+      setRemoteWorkspaceStats(null);
+      setGraphifyStats(null);
+      const nextRoot =
+        nextProj && nextProj !== '__ALL__'
+          ? joinWorkspacePath(openCodeContainerRoot, nextProj)
+          : openCodeContainerRoot;
+      setBrowsePath(nextRoot);
+      if (useOpenCodeLocalFs) {
+        void api
+          .getOpenCodeWorkspaceStats(
+            activeSession.id,
+            activeSession.name,
+            nextProj && nextProj !== '__ALL__' ? nextProj : undefined
+          )
+          .then((st) => setRemoteWorkspaceStats(st))
+          .catch(() => undefined);
+      }
+    },
+    [activeSession.id, activeSession.name, openCodeContainerRoot, useOpenCodeLocalFs]
+  );
+
+  const handleRefreshGraphify = useCallback(
+    async (force = false) => {
+      if (!useOpenCodeLocalFs && !hostStatus.online) return;
+      setGraphifyLoading(true);
+      try {
+        const res = await api.buildOpenCodeGraphify(activeWorkspaceRoot, force);
+        setGraphifyStats(res.graphify);
+        if (force) {
+          setStatusMessage(
+            `Graphify atualizado (${res.graphify.mode === 'cli' ? 'AST CLI' : 'estrutural'}): ${res.graphify.nodeCount} nós, ${res.graphify.edgeCount} relações em ${resolvedProject || 'workspace'}.`
+          );
+        }
+      } catch (err) {
+        if (force) {
+          setStatusMessage(`Graphify indisponível: ${(err as Error).message}`);
+        }
+      } finally {
+        setGraphifyLoading(false);
+      }
+    },
+    [activeWorkspaceRoot, hostStatus.online, resolvedProject, useOpenCodeLocalFs]
+  );
+
   // Preview cache isolated per session ID & Termux HTTP server state
   const [sessionFileCaches, setSessionFileCaches] = useState<
     Record<string, Record<string, string>>
@@ -472,41 +663,155 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   );
 
   const handleLoadFiles = useCallback(
-    async (overridePath?: string) => {
-      if (codeEngine !== 'opencode' && !hostStatus.online) return;
+    async (overridePath?: string, opts?: { autoOpenNew?: boolean; refreshStats?: boolean }) => {
+      if (!useOpenCodeLocalFs && !hostStatus.online) return [];
       const targetSessionId = activeSession.id;
-      const targetPath = (overridePath || browsePath || activeWorkspaceRoot).trim();
+      const targetPath = (overridePath || openCodeContainerRoot).trim();
       setLoadingFiles(true);
       try {
-        const res = codeEngine === 'opencode'
+        const res = useOpenCodeLocalFs
           ? await api.listOpenCodeFiles(activeSession.id, activeSession.name, targetPath, 10)
-          : await api.listHostFiles(targetPath, 4);
+          : await api.listHostFiles(targetPath, 5);
         if (Array.isArray(res.itens)) {
-          setHostFiles(res.itens);
+          const prevKnown = knownFilesRef.current;
+          const prevProjects =
+            codeEngine === 'opencode' ? listProjectFolders(hostFiles, openCodeContainerRoot) : [];
+          const wasSeeded = hasLoadedInitialTreeRef.current;
+          const nextItems = res.itens;
+          setHostFiles(nextItems);
+          knownFilesRef.current = new Set(nextItems.map((it) => normalizeTreePath(it.caminho).toLowerCase()));
+          hasLoadedInitialTreeRef.current = true;
           onSessionsChange((prev) =>
             prev.map((s) =>
-              s.id === targetSessionId ? { ...s, workspaceFiles: res.itens, updatedAt: Date.now() } : s
+              s.id === targetSessionId ? { ...s, workspaceFiles: nextItems, updatedAt: Date.now() } : s
             )
           );
+
+          // Track newly created files and folders with green dots; seed initial items as gray ('existing')
+          if (!wasSeeded) {
+            if (nextItems.length > 0) {
+              setFileMarkers((prev) => {
+                if (Object.keys(prev).length > 0) return prev;
+                const seeded: Record<string, FileChangeMarker> = {};
+                for (const entry of nextItems) {
+                  seeded[normalizeTreePath(entry.caminho).toLowerCase()] = 'existing';
+                }
+                return seeded;
+              });
+            }
+          } else {
+            const newEntries = nextItems.filter(
+              (it) => !prevKnown.has(normalizeTreePath(it.caminho).toLowerCase())
+            );
+            if (newEntries.length > 0) {
+              setFileMarkers((prev) => {
+                const updated = { ...prev };
+                for (const entry of newEntries) {
+                  const key = normalizeTreePath(entry.caminho).toLowerCase();
+                  if (!updated[key] || updated[key] === 'existing') updated[key] = 'new';
+                }
+                return updated;
+              });
+
+              // If OpenCode just created a brand-new project folder, automatically focus it
+              if (codeEngine === 'opencode' && opts?.autoOpenNew) {
+                const nextProjects = listProjectFolders(nextItems, openCodeContainerRoot);
+                const brandNewProject = nextProjects.find(
+                  (p) => !prevProjects.some((old) => old.toLowerCase() === p.toLowerCase())
+                );
+                if (brandNewProject) {
+                  setSelectedProject(brandNewProject);
+                  try {
+                    window.localStorage.setItem(`a30_active_project_${targetSessionId}`, brandNewProject);
+                  } catch {
+                    // ignore storage errors
+                  }
+                }
+              }
+
+              const dirsToExpand: string[] = [];
+              for (const entry of newEntries) {
+                const rel = getRelativeTreePath(entry, activeWorkspaceRoot);
+                if (entry.tipo === 'dir') {
+                  if (rel && !rel.includes('..')) dirsToExpand.push(rel);
+                  getAncestorRelativeDirs(rel).forEach((d) => dirsToExpand.push(d));
+                } else {
+                  getAncestorRelativeDirs(rel).forEach((d) => dirsToExpand.push(d));
+                }
+              }
+
+              if (dirsToExpand.length > 0) {
+                setExpandedDirs((prev) => {
+                  const next = new Set(prev);
+                  for (const d of dirsToExpand) next.add(d);
+                  return next;
+                });
+              }
+            }
+          }
+
+          if (opts?.autoOpenNew) {
+            const newFiles = nextItems.filter(
+              (it) => it.tipo === 'file' && !prevKnown.has(normalizeTreePath(it.caminho).toLowerCase())
+            );
+            const preferred =
+              newFiles.find((f) => /index\.html?$/i.test(f.caminho)) ||
+              newFiles.find((f) => /\.(html?|tsx?|jsx?|py|js|css)$/i.test(f.caminho)) ||
+              newFiles[0];
+            if (preferred) {
+              setTimeout(() => void openFileRef.current(preferred.caminho), 60);
+            }
+          }
+          if (useOpenCodeLocalFs && opts?.refreshStats !== false) {
+            void api
+              .getOpenCodeWorkspaceStats(
+                activeSession.id,
+                activeSession.name,
+                resolvedProject || undefined
+              )
+              .then((st) => setRemoteWorkspaceStats(st))
+              .catch(() => undefined);
+          }
+          return nextItems;
         } else if ('fallbackSaida' in res && res.fallbackSaida) {
           setStatusMessage(res.fallbackSaida);
         }
       } catch (err) {
-        setStatusMessage(`Erro ao listar arquivos: ${(err as Error).message}`);
+        if (!opts?.autoOpenNew) {
+          setStatusMessage(`Erro ao listar arquivos: ${(err as Error).message}`);
+        }
       } finally {
         setLoadingFiles(false);
       }
+      return [];
     },
-    [activeSession.id, activeSession.name, activeWorkspaceRoot, browsePath, codeEngine, hostStatus.online, onSessionsChange]
+    [
+      activeSession.id,
+      activeSession.name,
+      activeWorkspaceRoot,
+      codeEngine,
+      hostFiles,
+      hostStatus.online,
+      onSessionsChange,
+      openCodeContainerRoot,
+      resolvedProject,
+      useOpenCodeLocalFs,
+    ]
   );
 
-  // Sync browsePath, isolate preview cache and load files when switching sessions
+  // Sync browsePath, isolate preview cache and load files when switching sessions or container root
   useEffect(() => {
     setLastHealNotice(null);
     setStatusMessage('');
     setBrowsePath(activeWorkspaceRoot);
     const sessionFiles = activeSession.workspaceFiles || [];
     setHostFiles(sessionFiles);
+    knownFilesRef.current = new Set(
+      sessionFiles.map((f) => normalizeTreePath(f.caminho).toLowerCase())
+    );
+    hasLoadedInitialTreeRef.current = sessionFiles.length > 0;
+    setFileMarkers({});
+    setExpandedDirs(new Set());
     setPreviewPort(String(activeSession.previewServerPort || 8090));
     setPreviewRefreshNonce((n) => n + 1);
 
@@ -520,40 +825,28 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       setConsoleTab((prevTab) => (prevTab === 'preview' ? 'terminal' : prevTab));
     }
 
-    if (codeEngine === 'opencode' || hostStatus.online) {
-      void handleLoadFiles(activeWorkspaceRoot);
+    if (useOpenCodeLocalFs || hostStatus.online) {
+      void handleLoadFiles(openCodeContainerRoot);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSession.id, activeWorkspaceRoot, codeEngine, hostStatus.online]);
+  }, [activeSession.id, openCodeContainerRoot, codeEngine, hostStatus.online, useOpenCodeLocalFs]);
 
-  // Sincroniza o Explorer e o arquivo aberto com alteraÃ§Ãµes feitas pelo OpenCode.
+  // Keep Explorer breadcrumb synced when active project switches
   useEffect(() => {
-    if (codeEngine !== 'opencode' || !openCodeWorkspace) return;
-    let stopped = false;
-    const refresh = async () => {
-      if (stopped) return;
-      try {
-        await handleLoadFiles();
-        const currentPath = codeBuffer.filePath;
-        if (!currentPath || !currentPath.toLowerCase().startsWith(openCodeWorkspace.toLowerCase())) return;
-        const disk = await api.readOpenCodeFile(activeSession.id, activeSession.name, currentPath);
-        if (stopped) return;
-        const baseline = editorDiskContentRef.current;
-        if (baseline && baseline.sessionId === activeSession.id && baseline.path === currentPath && codeBuffer.content === baseline.content && disk.conteudo !== baseline.content) {
-          editorDiskContentRef.current = { sessionId: activeSession.id, path: currentPath, content: disk.conteudo };
-          updateCodeBuffer((prev) => ({ ...prev, content: disk.conteudo }));
-          setSessionFileEntry(activeSession.id, currentPath, disk.conteudo);
-          setPreviewRefreshNonce((n) => n + 1);
-          setStatusMessage('Arquivo atualizado no editor apÃ³s alteraÃ§Ã£o feita pelo OpenCode.');
-        }
-      } catch {
-        // O OpenCode pode estar criando, renomeando ou removendo arquivos neste instante.
-      }
-    };
-    const timer = window.setInterval(() => { void refresh(); }, 2200);
-    void refresh();
-    return () => { stopped = true; window.clearInterval(timer); };
-  }, [codeEngine, openCodeWorkspace, activeSession.id, activeSession.name, activeWorkspaceRoot, codeBuffer.filePath, codeBuffer.content, handleLoadFiles, updateCodeBuffer, setSessionFileEntry]);
+    setBrowsePath(activeWorkspaceRoot);
+  }, [activeWorkspaceRoot]);
+
+  // Live workspace sync: appear automatically while OpenCode creates or edits files
+  const liveSyncOpenCode = useCallback(() => {
+    if (codeEngine !== 'opencode') return;
+    if (!useOpenCodeLocalFs && !hostStatus.online) return;
+    void handleLoadFiles(openCodeContainerRoot, { autoOpenNew: true });
+  }, [codeEngine, handleLoadFiles, hostStatus.online, openCodeContainerRoot, useOpenCodeLocalFs]);
+
+  useVisibilityPolling(liveSyncOpenCode, chatStreaming ? 3_000 : 6_000, {
+    enabled: codeEngine === 'opencode' && (chatStreaming || Boolean(openCodeUiUrl)) && (useOpenCodeLocalFs || hostStatus.online),
+    immediate: false,
+  });
 
   // Keep current session file cache updated with active editor and linked files
   useEffect(() => {
@@ -645,7 +938,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     () =>
       buildDynamicNextSteps({
         sessionName: activeSession.name,
-        workspaceRoot: activeWorkspaceRoot,
+        workspaceRoot: sessionWorkspaceRoot,
         codeBuffer,
         chatMessages,
         hostFiles,
@@ -672,7 +965,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       )
       .slice(0, 14);
 
-    if (candidates.length === 0) {
+    if (candidates.length === 0 || !hostStatus.online) {
       setPreviewRefreshNonce((n) => n + 1);
       return;
     }
@@ -681,16 +974,15 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     await Promise.all(
       candidates.map(async (item) => {
         try {
-          const res = codeEngine === 'opencode'
-            ? await api.readOpenCodeFile(activeSession.id, activeSession.name, item.caminho)
-            : hostStatus.online
-              ? await api.readHostFile(item.caminho)
-              : null;
-          if (res && typeof res.conteudo === 'string') {
+          const res =
+            useOpenCodeLocalFs
+              ? await api.readOpenCodeFile(activeSession.id, activeSession.name, item.caminho)
+              : await api.readHostFile(item.caminho);
+          if (typeof res.conteudo === 'string') {
             updates[item.caminho] = res.conteudo;
           }
         } catch {
-          // Ignore arquivos removidos ou ainda sendo gravados durante a geraÃ§Ã£o.
+          // ignore unreadable asset
         }
       })
     );
@@ -704,7 +996,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       }));
     }
     setPreviewRefreshNonce((n) => n + 1);
-  }, [activeSession.id, activeSession.name, codeEngine, hostFiles, hostStatus.online, codeBuffer.filePath]);
+  }, [activeSession.id, hostFiles, hostStatus.online, codeBuffer.filePath]);
 
   const handleOpenPreview = async () => {
     setConsoleTab('preview');
@@ -729,7 +1021,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         previewServerPort: numericPort,
       }));
       setStatusMessage(
-        `Servidor Web do workspace iniciado no Termux (${localUrl})${res.job_id ? ` Â· Job ${res.job_id}` : ''}.`
+        `Servidor Web do workspace iniciado no Termux (${localUrl})${res.job_id ? ` · Job ${res.job_id}` : ''}.`
       );
     } catch (err) {
       setStatusMessage(`Erro ao iniciar servidor web: ${(err as Error).message}`);
@@ -760,7 +1052,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     onSelectSession(created.id);
     setNewSessionName('');
     setShowNewSessionForm(false);
-    setStatusMessage(`SessÃ£o "${created.name}" criada com workspace em ${created.workspaceRoot}.`);
+    setStatusMessage(`Sessão "${created.name}" criada com workspace em ${created.workspaceRoot}.`);
   };
 
   const handleCommitRename = (sessionId: string) => {
@@ -785,7 +1077,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
   };
 
   const handleUseSkillInPrompt = (sk: A30Skill) => {
-    const snippet = `Use a skill "${sk.name}" (${sk.scriptPath}) â€” ${sk.description}`;
+    const snippet = `Use a skill "${sk.name}" (${sk.scriptPath}) — ${sk.description}`;
     setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n${snippet}` : snippet));
     if (sk.code && !codeBuffer.linkedFiles.some((f) => f.path === sk.scriptPath)) {
       updateCodeBuffer((prev) => ({
@@ -793,7 +1085,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         linkedFiles: [...prev.linkedFiles.slice(-5), { path: sk.scriptPath, content: sk.code }],
       }));
     }
-    setStatusMessage(`Skill "${sk.name}" adicionada ao chat e fixada na sessÃ£o.`);
+    setStatusMessage(`Skill "${sk.name}" adicionada ao chat e fixada na sessão.`);
   };
 
   const handleOpenSkillInEditor = (sk: A30Skill) => {
@@ -808,19 +1100,19 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         projectGoal: s.codeBuffer.projectGoal || sk.description,
       },
     }));
-    setStatusMessage(`Skill "${sk.name}" aberta na sessÃ£o "${activeSession.name}".`);
+    setStatusMessage(`Skill "${sk.name}" aberta na sessão "${activeSession.name}".`);
   };
 
   const handleOpenFile = async (caminho: string) => {
     const targetSessionId = activeSession.id;
     try {
-      const res = codeEngine === 'opencode'
-        ? await api.readOpenCodeFile(activeSession.id, activeSession.name, caminho)
-        : await api.readHostFile(caminho);
+      const res =
+        useOpenCodeLocalFs
+          ? await api.readOpenCodeFile(activeSession.id, activeSession.name, caminho)
+          : await api.readHostFile(caminho);
       if (res.conteudo !== undefined) {
         const lang = detectLangFromPath(caminho);
         const content = res.conteudo ?? '';
-        editorDiskContentRef.current = { sessionId: targetSessionId, path: caminho, content };
         setSessionFileEntry(targetSessionId, caminho, content);
         onSessionsChange((prev) =>
           prev.map((s) =>
@@ -846,7 +1138,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           void hydratePreviewAssets();
         }
       } else {
-        setStatusMessage(('saida' in res ? res.saida : undefined) || 'NÃ£o foi possÃ­vel ler o arquivo.');
+        setStatusMessage(('saida' in res && res.saida) || 'Não foi possível ler o arquivo.');
       }
     } catch (err) {
       setStatusMessage(`Erro: ${(err as Error).message}`);
@@ -855,14 +1147,15 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
   const handlePinContextFile = async (caminho: string) => {
     if (codeBuffer.linkedFiles.some((f) => f.path === caminho)) {
-      setStatusMessage(`Arquivo jÃ¡ vinculado ao contexto: ${caminho}`);
+      setStatusMessage(`Arquivo já vinculado ao contexto: ${caminho}`);
       return;
     }
     const targetSessionId = activeSession.id;
     try {
-      const res = codeEngine === 'opencode'
-        ? await api.readOpenCodeFile(activeSession.id, activeSession.name, caminho)
-        : await api.readHostFile(caminho);
+      const res =
+        useOpenCodeLocalFs
+          ? await api.readOpenCodeFile(activeSession.id, activeSession.name, caminho)
+          : await api.readHostFile(caminho);
       if (res.conteudo !== undefined) {
         const content = res.conteudo ?? '';
         setSessionFileEntry(targetSessionId, caminho, content);
@@ -870,7 +1163,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           ...prev,
           linkedFiles: [...prev.linkedFiles.slice(-5), { path: caminho, content }],
         }));
-        setStatusMessage(`Arquivo fixado na memÃ³ria da sessÃ£o: ${caminho}`);
+        setStatusMessage(`Arquivo fixado na memória da sessão: ${caminho}`);
       }
     } catch (err) {
       setStatusMessage(`Erro ao vincular contexto: ${(err as Error).message}`);
@@ -892,19 +1185,19 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     const fullPath = rawRel.startsWith('~/') ? rawRel : `${base}/${rawRel}`;
 
     if (showNewItemForm === 'folder') {
-      try {
-        if (codeEngine === 'opencode') {
-          await api.createOpenCodeDirectory(activeSession.id, activeSession.name, fullPath);
-        } else if (hostStatus.online) {
-          const expanded = fullPath.startsWith('~/') ? '$HOME/' + fullPath.slice(2) : fullPath;
-          await api.executeHostCommand('mkdir -p "' + expanded + '"', 'normal');
-        } else {
-          throw new Error('Conecte o hospedeiro para criar pastas no workspace A30.');
+      if (useOpenCodeLocalFs || hostStatus.online) {
+        try {
+          if (useOpenCodeLocalFs) {
+            await api.createOpenCodeDirectory(activeSession.id, activeSession.name, fullPath);
+          } else {
+            const expanded = fullPath.startsWith('~/') ? `$HOME/${fullPath.slice(2)}` : fullPath;
+            await api.executeHostCommand(`mkdir -p "${expanded}"`, 'normal');
+          }
+          await handleLoadFiles(base);
+          setStatusMessage(`Pasta criada: ${fullPath}`);
+        } catch (err) {
+          setStatusMessage(`Erro ao criar pasta: ${(err as Error).message}`);
         }
-        await handleLoadFiles(base);
-        setStatusMessage('Pasta criada: ' + fullPath);
-      } catch (err) {
-        setStatusMessage('Erro ao criar pasta: ' + (err as Error).message);
       }
     } else if (showNewItemForm === 'file') {
       const lang = detectLangFromPath(fullPath);
@@ -912,9 +1205,9 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         lang === 'html'
           ? '<!DOCTYPE html>\n<html lang="pt-BR">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>Projeto A30</title>\n</head>\n<body>\n  <h1>Novo Projeto</h1>\n</body>\n</html>\n'
           : '';
-      if (codeEngine === 'opencode' || hostStatus.online) {
+      if (useOpenCodeLocalFs || hostStatus.online) {
         try {
-          if (codeEngine === 'opencode') {
+          if (useOpenCodeLocalFs) {
             await api.writeOpenCodeFile(activeSession.id, activeSession.name, fullPath, starter);
           } else {
             await api.writeHostFile(fullPath, starter);
@@ -945,7 +1238,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     const rawText = (overrideText ?? prompt).trim();
     const usedAttachments = overrideText ? [] : pendingAttachments;
     if ((!rawText && usedAttachments.length === 0) || chatStreaming) return;
-    const cleanText = rawText || 'Analise este anexo e explique o que vocÃª vÃª.';
+    const cleanText = rawText || 'Analise este anexo e explique o que você vê.';
 
     if (!overrideText) setPrompt('');
     if (!overrideText && usedAttachments.length > 0) {
@@ -976,8 +1269,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     setChatStreaming(true);
     setLiveStatus(
       usedAttachments.some((a) => a.kind === 'image')
-        ? 'Analisando imagem/print com VisÃ£o IA...'
-        : 'Analisando projeto com Engenheiro SÃªnior...'
+        ? 'Analisando imagem/print com Visão IA...'
+        : 'Analisando projeto com Engenheiro Sênior...'
     );
     setLiveStreamingText('');
     setLiveToolSteps([]);
@@ -989,36 +1282,232 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
     try {
       if (codeEngine === 'opencode') {
-        if (openCodeModelCount === 0) {
-          throw new Error('Nenhum provedor/modelo estÃ¡ configurado no OpenCode. Execute opencode auth login no PowerShell e depois selecione OPENCODE novamente.');
+        if (openCodeModelCount === 0 && gambiarraModels.length === 0 && !hostStatus.online) {
+          throw new Error('Conecte seu PC Windows para usar o criador de código OpenCode (GambiarraFree) ou configure o CLI local.');
         }
-        if (usedAttachments.length > 0) {
-          throw new Error('O envio de anexos diretamente ao OpenCode ainda nÃ£o estÃ¡ habilitado. Use texto ou vincule o arquivo ao workspace primeiro.');
-        }
-        setLiveStatus('Iniciando OpenCode e preparando o workspace...');
-        const result = await api.runOpenCodePrompt({
-          a30SessionId: activeSession.id,
+        pollCancelRef.current = false;
+        // Demote previous command's green/orange dots to gray ('existing') so this turn highlights only what changed NOW
+        setFileMarkers((prev) => {
+          const aged: Record<string, FileChangeMarker> = {};
+          for (const key of Object.keys(prev)) {
+            aged[key] = 'existing';
+          }
+          for (const item of hostFiles) {
+            aged[normalizeTreePath(item.caminho).toLowerCase()] = 'existing';
+          }
+          return aged;
+        });
+        setLiveStatus(
+          openCodeAgentMode === 'plan'
+            ? 'Indexando Graphify e iniciando OpenCode Plan...'
+            : 'Indexando Graphify e iniciando OpenCode Build...'
+        );
+        const startRes = await api.runOpenCodePrompt({
           prompt: cleanText,
-          projectName: activeSession.name,
-          language: codeEngine === 'opencode' ? 'auto' : requestedLang,
+          agent: openCodeAgentMode,
+          async: true,
+          projectName: resolvedProject || activeSession.name,
+          language: 'auto',
           currentFile: codeBuffer.filePath,
           currentCode: codeBuffer.content,
           projectGoal: codeBuffer.projectGoal,
+          model,
+          workspaceRoot: activeWorkspaceRoot,
+          workspaceTree: cleanScopedFiles
+            .slice(0, 120)
+            .map((f) => `${f.tipo === 'dir' ? '[DIR]' : '[FILE]'} ${f.relativo || f.caminho}`),
         });
-        setOpenCodeWorkspace(result.result.workspaceRoot);
+        if (startRes.result.workspaceRoot) {
+          const { container, project } = splitWorkspaceContainerAndProject(startRes.result.workspaceRoot);
+          if (container) setOpenCodeWorkspace(container);
+          if (project) setSelectedProject(project);
+        }
+        if (startRes.result.transport) setOpenCodeTransport(startRes.result.transport);
+        if (startRes.result.graphify) setGraphifyStats(startRes.result.graphify);
+
+        let finalText = startRes.result.text || '';
+        let rawSteps = startRes.result.toolSteps || [];
+        let degraded = false;
+
+        // Async polling loop (2s interval) — completely avoids Cloudflare HTTP 524 timeouts!
+        if (startRes.async && startRes.result.sessionId) {
+          const sid = startRes.result.sessionId;
+          const startedAt = startRes.result.startedAt || Date.now() - 2_000;
+          const baselineCount = startRes.result.baselineCount;
+          setLiveStatus(
+            openCodeAgentMode === 'plan'
+              ? 'OpenCode Plan analisando o projeto ao vivo...'
+              : 'OpenCode Build trabalhando ao vivo (sem limite de 100s)...'
+          );
+
+          const maxWaitMs = 6 * 60_000;
+          const pollStartMs = Date.now();
+          let pollTick = 0;
+          let exitedByDone = false;
+          let lastSessionError = '';
+          let consecutivePollErrors = 0;
+
+          while (!pollCancelRef.current && Date.now() - pollStartMs < maxWaitMs) {
+            await new Promise((r) => setTimeout(r, 2_000));
+            if (pollCancelRef.current) break;
+            pollTick += 1;
+            const elapsedSec = Math.round((Date.now() - pollStartMs) / 1000);
+
+            try {
+              const polled = await api.pollOpenCodeSession(sid, startedAt, baselineCount);
+              consecutivePollErrors = 0;
+              const pSteps = polled.status.toolSteps || [];
+              rawSteps = pSteps;
+              const liveMapped: ToolTraceStep[] = pSteps.map((step, idx) => ({
+                id: `opencode-live-${idx}-${step.timestamp || Date.now()}`,
+                name: `opencode:${step.name}`,
+                args: step.args || {},
+                output: step.outputSummary,
+                status: step.status,
+                timestamp: step.timestamp || Date.now(),
+              }));
+              setLiveToolSteps(liveMapped);
+
+              if (pSteps.length > 0) {
+                const last = pSteps[pSteps.length - 1];
+                const anyRunning = pSteps.some((s) => s.status === 'running');
+                setLiveStatus(
+                  `${openCodeAgentMode === 'plan' ? 'Plan' : 'Build'} (${elapsedSec}s) · ${pSteps.length} etapa(s) · ${
+                    anyRunning ? `executando ${last.name}` : `aguardando próxima etapa (último: ${last.name})`
+                  }`
+                );
+                // Refresh Explorer every ~4s while AI is writing files
+                if (pollTick % 2 === 0 && openCodeAgentMode === 'build') {
+                  void handleLoadFiles(openCodeContainerRoot, { autoOpenNew: false, refreshStats: false });
+                }
+              } else if (polled.status.waitingForModel) {
+                setLiveStatus(
+                  `Aguardando modelo iniciar resposta (${elapsedSec}s)...`
+                );
+              } else {
+                setLiveStatus(
+                  `OpenCode ${openCodeAgentMode === 'plan' ? 'Plan' : 'Build'} gerando resposta (${elapsedSec}s)...`
+                );
+              }
+
+              if (polled.status.done) {
+                exitedByDone = true;
+                finalText = polled.status.text || finalText;
+                degraded = Boolean(polled.status.degradedResponse);
+                lastSessionError = polled.status.sessionError || '';
+                break;
+              }
+            } catch (pollErr) {
+              consecutivePollErrors += 1;
+              if (consecutivePollErrors >= 6) {
+                throw new Error(
+                  `Perda de conexão com o PC Windows durante a espera: ${(pollErr as Error).message}`
+                );
+              }
+              setLiveStatus(`Reconectando ao PC Windows (${elapsedSec}s)...`);
+            }
+          }
+
+          if (pollCancelRef.current) {
+            setStatusMessage('Espera interrompida (o OpenCode pode continuar finalizando no seu PC).');
+            return;
+          }
+          if (!finalText && rawSteps.length === 0) {
+            const elapsedSec = Math.round((Date.now() - pollStartMs) / 1000);
+            if (lastSessionError) {
+              throw new Error(lastSessionError);
+            }
+            if (exitedByDone) {
+              throw new Error(
+                `A sessão do OpenCode encerrou após ${elapsedSec}s sem resposta do modelo. Verifique se o modelo selecionado está disponível no GambiarraFree ou tente outro modelo.`
+              );
+            }
+            throw new Error(
+              `Tempo limite de espera atingido (${elapsedSec}s / 6 min) sem retorno final do modelo.`
+            );
+          }
+          if (!finalText) {
+            finalText = `Execução encerrada após ${rawSteps.length} etapa(s). Verifique os arquivos sincronizados no Explorer.`;
+          }
+        }
+
+        const expectsFileMutation =
+          openCodeAgentMode === 'build' &&
+          /\b(crie|criar|corrija|corrigir|edite|editar|modifique|modificar|atualize|atualizar|refatore|refatorar|refatoração|implemente|implementar|construa|construir|adicione|adicionar|remova|remover|delete|create|update|fix|implement|refactor)\b/i.test(cleanText);
+        const confirmedWriteSteps = rawSteps.filter(
+          (step) =>
+            step.status === 'completed' &&
+            /write|edit|patch|replace|create|mkdir|save|delete|remove|move|rename/i.test(step.name)
+        );
+        const missingWriteConfirmation = expectsFileMutation && confirmedWriteSteps.length === 0;
+        if (missingWriteConfirmation) {
+          degraded = true;
+          finalText = `⚠️ O Build encerrou sem confirmar nenhuma operação de escrita nos arquivos. A resposta abaixo não será considerada uma implementação concluída.\n\n${finalText}`;
+        }
+
+        const mappedTrace: ToolTraceStep[] = rawSteps.map((step, idx) => ({
+          id: `opencode-step-${idx}-${step.timestamp || Date.now()}`,
+          name: `opencode:${step.name}`,
+          args: step.args || {},
+          output: step.outputSummary,
+          status: step.status,
+          timestamp: step.timestamp || Date.now(),
+        }));
+
+        // Mark touched paths from tool calls: orange if existing (modified), green if brand new
+        if (rawSteps.length > 0) {
+          const wsNorm = normalizeTreePath(startRes.result.workspaceRoot || activeWorkspaceRoot).toLowerCase();
+          setFileMarkers((prev) => {
+            const next = { ...prev };
+            for (const step of rawSteps) {
+              const lowerName = step.name.toLowerCase();
+              const isWriteAction = /write|edit|patch|replace|create|mkdir|save/.test(lowerName);
+              if (!isWriteAction) continue;
+              for (const rawPath of extractPathsFromToolStep(step.args || {})) {
+                const norm = normalizeTreePath(rawPath).toLowerCase();
+                if (!norm) continue;
+                const matchedKnown =
+                  knownFilesRef.current.has(norm) ||
+                  Array.from(knownFilesRef.current).some(
+                    (known) => known.endsWith(`/${norm}`) || (wsNorm && norm === `${wsNorm}/${known}`)
+                  );
+                const targetKey =
+                  Array.from(knownFilesRef.current).find((known) => known === norm || known.endsWith(`/${norm}`)) || norm;
+                next[targetKey] = matchedKnown ? 'modified' : 'new';
+              }
+            }
+            return next;
+          });
+        }
+
+        const wsLabel = startRes.result.workspaceRoot || activeWorkspaceRoot;
         const assistantMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: `${result.result.text}\n\nWorkspace OpenCode: ${result.result.workspaceRoot}`,
+          content: finalText,
           timestamp: Date.now(),
-          model: result.result.model || 'OpenCode',
+          model: `${startRes.result.model || model.replace('gambiarra::', '') || 'OpenCode'} · ${
+            (startRes.result.agent || openCodeAgentMode) === 'plan' ? 'Plan' : 'Build'
+          }`,
+          ...(mappedTrace.length > 0 ? { toolSteps: mappedTrace } : {}),
         };
         updateActiveSession((s) => ({
           ...s,
           explanation: assistantMsg.content.slice(0, 260),
           chatMessages: [...(s.chatMessages || nextHistory), assistantMsg].slice(-30),
         }));
-        setStatusMessage(`OpenCode concluiu a tarefa. Workspace: ${result.result.workspaceRoot}`);
+        setStatusMessage(
+          degraded
+            ? missingWriteConfirmation
+              ? 'Build não confirmou alterações nos arquivos. A tarefa permanece pendente; verifique o modelo e as etapas executadas.'
+              : `Modelo devolveu resposta genérica após ${rawSteps.length} etapa(s) — considere trocar o modelo.`
+            : `OpenCode (${openCodeAgentMode === 'plan' ? 'Plan' : 'Build'}) concluiu. Sincronizando ${wsLabel}...`
+        );
+        // Immediately sync full container tree (so new project folders appear) & refresh Graphify for active project
+        await handleLoadFiles(openCodeContainerRoot, { autoOpenNew: openCodeAgentMode === 'build', refreshStats: true });
+        if (openCodeAgentMode === 'build') {
+          void handleRefreshGraphify(false);
+        }
         return;
       }
       await api.streamAgentChat(
@@ -1031,7 +1520,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           systemContext: {
             code: {
               sessionName: activeSession.name,
-              workspaceRoot: activeWorkspaceRoot,
+              workspaceRoot: sessionWorkspaceRoot,
               workspaceTree: hostFiles.map((f) => `${f.tipo === 'dir' ? '[DIR]' : '[FILE]'} ${f.caminho}`),
               filePath: codeBuffer.filePath,
               language: codeBuffer.language,
@@ -1048,7 +1537,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         {
           onStatus: (st) => {
             if (st.phase === 'analyzing_image') {
-              setLiveStatus(`Lendo imagem/print com VisÃ£o IA (${st.detail || 'NIM'})...`);
+              setLiveStatus(`Lendo imagem/print com Visão IA (${st.detail || 'NIM'})...`);
             } else if (st.phase === 'cache_hit') {
               setLiveStatus('Cache Local NVIDIA');
               setLastCacheHit(true);
@@ -1056,7 +1545,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               setLiveStatus('Executando ferramentas no workspace e web...');
             } else {
               setLiveStreamingText('');
-              setLiveStatus('Engenheiro SÃªnior estruturando resposta...');
+              setLiveStatus('Engenheiro Sênior estruturando resposta...');
             }
           },
           onToken: (tk) => {
@@ -1121,7 +1610,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           },
           onWorkspaceTree: () => {
             if (hostStatus.online) {
-              void handleLoadFiles(activeWorkspaceRoot);
+              void handleLoadFiles(sessionWorkspaceRoot);
             }
           },
           onAssistantAttachments: (atts) => {
@@ -1172,7 +1661,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         const errMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: `Falha na conexÃ£o com o Engenheiro IA: ${(err as Error).message}`,
+          content: `Falha na conexão com o Engenheiro IA: ${(err as Error).message}`,
           timestamp: Date.now(),
           toolSteps: currentTools.length > 0 ? currentTools : undefined,
         };
@@ -1187,8 +1676,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       setLiveStatus('');
       setLiveStreamingText('');
       setLiveToolSteps([]);
-      if (hostStatus.online && codeEngine !== 'opencode') {
-        void handleLoadFiles(activeWorkspaceRoot);
+      if (hostStatus.online) {
+        void handleLoadFiles(sessionWorkspaceRoot);
       }
     }
   };
@@ -1235,42 +1724,12 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
     const effectiveGoal =
       codeBuffer.projectGoal.trim() ||
       cleanPrompt ||
-      `Projeto da sessÃ£o ${activeSession.name}`;
+      `Projeto da sessão ${activeSession.name}`;
     const userInstruction = isAutoHeal
       ? `Auto-Cura do erro em ${codeBuffer.filePath}`
       : cleanPrompt;
 
     try {
-      if (codeEngine === 'opencode') {
-        if (openCodeModelCount === 0) {
-          throw new Error('Nenhum provedor/modelo estÃ¡ configurado no OpenCode. Execute opencode auth login no PowerShell e depois selecione OPENCODE novamente.');
-        }
-        const result = await api.runOpenCodePrompt({
-          a30SessionId: activeSession.id,
-          prompt: userInstruction,
-          projectName: activeSession.name,
-          language: requestedLang,
-          currentFile: codeBuffer.filePath,
-          currentCode: codeBuffer.content,
-          projectGoal: effectiveGoal,
-        });
-        setOpenCodeWorkspace(result.result.workspaceRoot);
-        const assistantMsg: ChatMessage = {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: `${result.result.text}\n\nWorkspace OpenCode: ${result.result.workspaceRoot}`,
-          timestamp: Date.now(),
-          model: result.result.model || 'OpenCode',
-        };
-        updateActiveSession((s) => ({
-          ...s,
-          explanation: assistantMsg.content.slice(0, 260),
-          chatMessages: [...(s.chatMessages || []), assistantMsg].slice(-30),
-        }));
-        setStatusMessage(`OpenCode trabalhou no workspace: ${result.result.workspaceRoot}`);
-        if (!isAutoHeal) setPrompt('');
-        return;
-      }
       const res = await api.generateCode({
         prompt: userInstruction,
         language: requestedLang,
@@ -1308,7 +1767,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
         {
           id: crypto.randomUUID(),
           role: 'assistant' as const,
-          text: res.explanation || 'CÃ³digo gerado no editor.',
+          text: res.explanation || 'Código gerado no editor.',
           language: resolvedLang,
           timestamp: Date.now(),
         },
@@ -1334,32 +1793,39 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       if (resolvedLang === 'html') {
         setConsoleTab('preview');
       }
-      setStatusMessage(`CÃ³digo gerado no editor (${resolvedLang}): ${nextPath}`);
+      setStatusMessage(`Código gerado no editor (${resolvedLang}): ${nextPath}`);
     } catch (err) {
-      setStatusMessage(`Falha na geraÃ§Ã£o rÃ¡pida: ${(err as Error).message}`);
+      setStatusMessage(`Falha na geração rápida: ${(err as Error).message}`);
     } finally {
       setGenerating(false);
     }
   };
 
   const handleSaveToHost = async () => {
-    if ((codeEngine !== 'opencode' && !hostStatus.online) || saving) return;
+    if ((!useOpenCodeLocalFs && !hostStatus.online) || saving) return;
     setSaving(true);
     try {
-      const res = codeEngine === 'opencode'
+      const res = useOpenCodeLocalFs
         ? await api.writeOpenCodeFile(activeSession.id, activeSession.name, codeBuffer.filePath, codeBuffer.content)
         : await api.writeHostFile(codeBuffer.filePath, codeBuffer.content);
-      editorDiskContentRef.current = { sessionId: activeSession.id, path: codeBuffer.filePath, content: codeBuffer.content };
       setSessionFileEntry(activeSession.id, codeBuffer.filePath, codeBuffer.content);
+      const savedKey = normalizeTreePath(codeBuffer.filePath).toLowerCase();
+      if (savedKey) {
+        setFileMarkers((prev) => ({
+          ...prev,
+          [savedKey]: knownFilesRef.current.has(savedKey) ? 'modified' : 'new',
+        }));
+      }
       setPreviewRefreshNonce((n) => n + 1);
-      setStatusMessage(('saida' in res ? res.saida : undefined) || ('Salvo em ' + codeBuffer.filePath));
-      await handleLoadFiles();
+      setStatusMessage(('saida' in res && res.saida) || `Salvo em ${codeBuffer.filePath}`);
+      await handleLoadFiles(activeWorkspaceRoot, { refreshStats: true });
     } catch (err) {
       setStatusMessage(`Erro ao salvar: ${(err as Error).message}`);
     } finally {
       setSaving(false);
     }
   };
+  openFileRef.current = handleOpenFile;
 
   const handleRunOnHost = async () => {
     if (!hostStatus.online || running) return;
@@ -1389,7 +1855,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               {
                 id: crypto.randomUUID(),
                 role: 'assistant' as const,
-                text: `Auto-Cura aplicada: ${res.appliedActions.join(' Â· ') || 'patch automÃ¡tico'}`,
+                text: `Auto-Cura aplicada: ${res.appliedActions.join(' · ') || 'patch automático'}`,
                 language: s.codeBuffer.language,
                 timestamp: Date.now(),
               },
@@ -1426,10 +1892,10 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       setStatusMessage(
         res.autoHealed
           ? res.hasError
-            ? 'Auto-Cura aplicada no cÃ³digo/dependÃªncias, mas ainda restou aviso na saÃ­da.'
+            ? 'Auto-Cura aplicada no código/dependências, mas ainda restou aviso na saída.'
             : 'Erro interceptado e corrigido automaticamente pela A30SelfHealingEngine.'
           : res.hasError
-            ? 'ExecuÃ§Ã£o retornou erro.'
+            ? 'Execução retornou erro.'
             : 'Executado com sucesso.'
       );
     } catch (err) {
@@ -1487,15 +1953,15 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       });
 
       let outputText =
-        res.saida || (res.job_id ? `Job em background enfileirado: ${res.job_id}` : 'ConcluÃ­do sem saÃ­da.');
+        res.saida || (res.job_id ? `Job em background enfileirado: ${res.job_id}` : 'Concluído sem saída.');
 
       if (res.selfHealReport?.detected) {
         applyTerminalHealReport(res.selfHealReport);
         if (res.selfHealReport.healedAutomatically) {
           const summaryLines = [
             `[A30SelfHealingEngine] Falha interceptada e corrigida automaticamente:`,
-            ...(res.selfHealReport.appliedActions || []).map((a) => ` â€¢ ${a}`),
-            '--- SaÃ­da apÃ³s correÃ§Ã£o ---',
+            ...(res.selfHealReport.appliedActions || []).map((a) => ` • ${a}`),
+            '--- Saída após correção ---',
             outputText,
           ];
           outputText = summaryLines.join('\n');
@@ -1560,7 +2026,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       },
     }));
     setLastHealNotice(null);
-    setStatusMessage(`Chat e contexto da sessÃ£o "${activeSession.name}" limpos.`);
+    setStatusMessage(`Chat e contexto da sessão "${activeSession.name}" limpos.`);
   };
 
   const handleCopy = async () => {
@@ -1587,7 +2053,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
       <SuperAgentInlineDrawer mode="code" />
       {/* Isolated Code Studio Sessions Bar */}
       <section
-        aria-label="SessÃµes de Projeto do Workspace"
+        aria-label="Sessões de Projeto do Workspace"
         className="p-3.5 rounded-xl border border-emerald-500/20 bg-[#080D12]/95 space-y-3 min-w-0"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1598,7 +2064,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 SYS // WORKSPACES ({sessions.length})
               </h2>
               <p className="text-[11px] font-mono text-slate-400 truncate">
-                ROOT: <span className="text-emerald-300/80">{activeWorkspaceRoot}</span>
+                ROOT: <span className="text-emerald-300/80">{sessionWorkspaceRoot}</span>
               </p>
             </div>
           </div>
@@ -1624,7 +2090,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               className="min-h-[36px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Nova SessÃ£o</span>
+              <span>Nova Sessão</span>
             </button>
           </div>
         </div>
@@ -1638,7 +2104,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               type="text"
               value={newSessionName}
               onChange={(e) => setNewSessionName(e.target.value)}
-              placeholder="Nome do projeto/sessÃ£o (ex: PreÃ§o Bitcoin, Painel Login, Monitoramento...)"
+              placeholder="Nome do projeto/sessão (ex: Preço Bitcoin, Painel Login, Monitoramento...)"
               autoFocus
               className="flex-1 min-w-0 w-full sm:w-auto min-h-[38px] px-3 rounded-md bg-[#080D12] border border-emerald-500/25 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
             />
@@ -1718,7 +2184,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 {isActive && !isRenaming && (
                   <button
                     type="button"
-                    title="Renomear sessÃ£o"
+                    title="Renomear sessão"
                     onClick={() => {
                       setRenamingSessionId(sess.id);
                       setRenameDraft(sess.name);
@@ -1750,7 +2216,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   ) : (
                     <button
                       type="button"
-                      title="Remover sessÃ£o"
+                      title="Remover sessão"
                       onClick={() => setConfirmDeleteId(sess.id)}
                       className="p-1 text-slate-500 hover:text-red-400"
                     >
@@ -1768,7 +2234,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           <div className="p-3 rounded-lg border border-emerald-500/20 bg-[#05080C] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-slate-300">
-                CatÃ¡logo completo de Skills sincronizadas com o Engenheiro IA:
+                Catálogo completo de Skills sincronizadas com o Engenheiro IA:
               </span>
               <input
                 type="text"
@@ -1800,7 +2266,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                         </span>
                       </div>
                       <div className="font-mono text-[10px] text-slate-400 truncate">
-                        {sk.name} Â· {sk.scriptPath}
+                        {sk.name} · {sk.scriptPath}
                       </div>
                       <p className="text-[11px] text-slate-400 line-clamp-2">{sk.description}</p>
                     </div>
@@ -1845,21 +2311,77 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           isDragging ? 'border-emerald-400 ring-2 ring-emerald-500/30' : 'border-emerald-500/20'
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-[10px] font-mono uppercase tracking-[0.22em] text-emerald-400/80 mb-0.5">
-              DEV_CORE // ENGENHARIA AUTÃ”NOMA
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[10px] font-mono uppercase tracking-[0.22em] text-emerald-400/80 mb-0.5">
+                {codeEngine === 'opencode' ? 'OPENCODE // CRIADOR DE CÓDIGO' : 'DEV_CORE // ENGENHARIA AUTÔNOMA'}
+              </div>
+              <h1 className="text-lg sm:text-xl font-display font-semibold text-slate-50 flex items-center gap-2">
+                {codeEngine === 'opencode' ? (
+                  <Code2 className="w-5 h-5 text-sky-400 shrink-0" />
+                ) : (
+                  <Bot className="w-5 h-5 text-emerald-400 shrink-0" />
+                )}
+                <span className="break-words">
+                  {codeEngine === 'opencode' ? 'Criador OpenCode' : 'Engenheiro de Software Sênior'} · {activeSession.name}
+                </span>
+              </h1>
+              <p className="text-xs font-mono text-slate-400 mt-0.5 break-all">
+                {codeEngine === 'opencode'
+                  ? `OpenCode Build (${openCodeTransport === 'remote-gambiarra' ? 'PC Windows · GambiarraFree' : 'workspace'}) · ${openCodeWorkspace || sessionWorkspaceRoot}`
+                  : `Workspace em ${sessionWorkspaceRoot} · ${skills.length}_SKILLS · edição multi-arquivo`}
+              </p>
             </div>
-            <h1 className="text-lg sm:text-xl font-display font-semibold text-slate-50 flex items-center gap-2">
-              <Bot className="w-5 h-5 text-emerald-400 shrink-0" />
-              <span className="break-words">Engenheiro de Software SÃªnior Â· {activeSession.name}</span>
-            </h1>
-            <p className="text-xs font-mono text-slate-400 mt-0.5 break-all">
-              {codeEngine === 'opencode' ? `OpenCode Â· workspace ${openCodeWorkspace || 'serÃ¡ criado automaticamente'}` : `Workspace em ${activeWorkspaceRoot} Â· ${skills.length}_SKILLS Â· ediÃ§Ã£o multi-arquivo`}
-            </p>
+
+            <CodeEngineHeaderBar
+              sessionId={activeSession.id}
+              sessionName={activeSession.name}
+              codeEngine={codeEngine}
+              selectedModel={model}
+              gambiarraModels={gambiarraModels}
+              openCodeModelCount={openCodeModelCount}
+              onSelectModel={onSelectModel}
+              onChangeEngine={setCodeEngine}
+              onOpenCodeStatus={(workspaceRoot, modelCount, transport, uiUrl) => {
+                if (workspaceRoot) {
+                  const { container, project } = splitWorkspaceContainerAndProject(workspaceRoot);
+                  setOpenCodeWorkspace(container || workspaceRoot);
+                  if (project) setSelectedProject((prev) => prev || project);
+                }
+                setOpenCodeModelCount(modelCount);
+                if (transport) setOpenCodeTransport(transport);
+                if (uiUrl !== undefined) setOpenCodeUiUrl(uiUrl);
+              }}
+              onStatusMessage={setStatusMessage}
+            />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+          {codeEngine === 'a30' && (
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full pt-2 border-t border-emerald-500/10">
+            <select
+              aria-label="Especialização da linguagem"
+              value={requestedLang}
+              onChange={(e) => {
+                const val = e.target.value as CodeLanguage;
+                updateActiveSession((s) => ({
+                  ...s,
+                  requestedLang: val,
+                  codeBuffer:
+                    val !== 'auto'
+                      ? { ...s.codeBuffer, language: val }
+                      : s.codeBuffer,
+                }));
+              }}
+              className="min-h-[38px] max-w-full min-w-0 px-2.5 rounded-lg bg-[#05080C] border border-emerald-500/20 text-xs text-slate-200 focus:outline-none focus:border-emerald-400"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
             <select
               aria-label="Template de projeto"
               value={template}
@@ -1874,24 +2396,6 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 </option>
               ))}
             </select>
-
-            <div className="flex items-center gap-1 rounded-lg border border-emerald-500/20 bg-[#05080C] p-1">
-              <button type="button" onClick={() => { setCodeEngine('a30'); setStatusMessage('Motor A30 ativado. GambiarraFree e os modelos do A30 continuam disponÃ­veis.'); }} className={`min-h-[30px] px-2.5 rounded-md text-[10px] font-mono ${codeEngine === 'a30' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400 hover:text-slate-200'}`}>A30</button>
-              <button type="button" onClick={async () => { setCodeEngine('opencode'); setStatusMessage('Conectando ao OpenCode...'); try { const response = await api.getOpenCodeStatus(activeSession.id, activeSession.name); setOpenCodeWorkspace(response.status.workspaceRoot); setOpenCodeUiUrl(`${window.location.protocol}//${window.location.hostname}:${response.uiPort}/?directory=${encodeURIComponent(response.status.workspaceRoot)}&token=${encodeURIComponent(response.uiAccessToken)}`); const modelCount = (response.status.providers || []).reduce((total, provider) => total + provider.models.length, 0); setOpenCodeModelCount(modelCount); setStatusMessage(modelCount > 0 ? `OpenCode conectado Â· ${modelCount} modelos disponÃ­veis Â· workspace criado sob demanda.` : 'OpenCode iniciou, mas ainda nÃ£o hÃ¡ provedores/modelos configurados. Configure uma conta com: opencode auth login'); } catch (error) { setStatusMessage(`OpenCode indisponÃ­vel: ${(error as Error).message}`); }} } className={`min-h-[30px] px-2.5 rounded-md text-[10px] font-mono ${codeEngine === 'opencode' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'}`}>OPENCODE</button>
-            </div>
-
-            {codeEngine === 'a30' ? <select
-              aria-label="Modelo Gambiarra para engenharia"
-              value={model}
-              onChange={(e) => onSelectModel(e.target.value)}
-              className="min-h-[38px] w-full sm:w-auto max-w-full min-w-0 px-2.5 rounded-lg bg-[#05080C] border border-emerald-500/20 text-xs text-slate-200 focus:outline-none focus:border-emerald-400"
-            >
-              {gambiarraModels.map((m) => (
-                <option key={`${m.providerID}/${m.id}`} value={`gambiarra::${m.providerID}/${m.id}`}>
-                  {m.name} Â· {m.providerID}
-                </option>
-              ))}
-            </select> : <span className="px-2 text-[10px] font-mono text-sky-300">{openCodeModelCount > 0 ? `${openCodeModelCount} MODELOS OPENCODE` : 'SEM MODELOS Â· AUTH LOGIN'}</span>}
 
             <button
               type="button"
@@ -1929,38 +2433,70 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               onToggle={voice.toggleVoiceEnabled}
             />
           </div>
+          )}
         </div>
 
         {codeEngine === 'opencode' && (
-          <div className="rounded-xl overflow-hidden border border-sky-500/30 bg-[#070B12] shadow-[0_0_28px_rgba(14,165,233,0.10)]">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-sky-500/20 bg-[#0A111B]">
-              <div className="flex items-center gap-2 text-xs text-sky-200">
-                <Code2 className="w-4 h-4" />
-                <span className="font-mono tracking-wide">OPENCODE // PAINEL VISUAL OFICIAL</span>
-                <span className="text-slate-500">?</span>
-                <span className="text-slate-400">Sess?es, arquivos, diff e ferramentas</span>
-              </div>
-              {openCodeUiUrl && (
-                <a href={openCodeUiUrl} target="_blank" rel="noreferrer" className="text-[11px] text-sky-300 hover:text-sky-100 underline underline-offset-4">
-                  Abrir em nova aba
-                </a>
-              )}
-            </div>
-            {openCodeUiUrl ? (
-              <iframe
-                title="Painel visual oficial do OpenCode"
-                src={openCodeUiUrl}
-                className="block w-full h-[min(78vh,900px)] min-h-[620px] bg-[#070B12]"
-                allow="clipboard-read; clipboard-write"
-              />
-            ) : (
-              <div className="min-h-[240px] flex items-center justify-center text-sm text-slate-400">
-                Conecte o motor OpenCode para carregar o painel visual.
-              </div>
-            )}
-          </div>
+          <>
+            <OpenCodeVisualPanel
+              openCodeUiUrl={openCodeUiUrl}
+              workspaceRoot={activeWorkspaceRoot}
+              selectedModel={model}
+              gambiarraModels={gambiarraModels}
+              agentMode={openCodeAgentMode}
+              transport={openCodeTransport}
+              hostOnline={hostStatus.online}
+              sending={chatStreaming}
+              liveStatus={liveStatus}
+              liveToolSteps={liveToolSteps}
+              messages={chatMessages}
+              onSelectModel={onSelectModel}
+              onChangeAgentMode={setOpenCodeAgentMode}
+              onSubmitPrompt={(text) => void handleSendChat(text)}
+              onCancelRun={() => {
+                pollCancelRef.current = true;
+                setChatStreaming(false);
+                setLiveStatus('');
+              }}
+              onNewSession={() => {
+                pollCancelRef.current = true;
+                updateActiveSession((s) => ({
+                  ...s,
+                  chatMessages: [],
+                  explanation: '',
+                }));
+                setLiveStatus('');
+                setLiveToolSteps([]);
+                setStatusMessage('Nova sessão limpa iniciada no OpenCode.');
+              }}
+              onOpenFile={(p) => void handleOpenFile(p)}
+              onReconnect={() => void connectOpenCode()}
+            />
+            <CodeWorkspaceStatsBar
+              workspaceRoot={activeWorkspaceRoot}
+              projectLabel={resolvedProject || 'Todos os projetos'}
+              hostFiles={cleanScopedFiles}
+              fileContentCache={fileContentCache}
+              activeFilePath={codeBuffer.filePath}
+              activeContent={codeBuffer.content}
+              remoteStats={remoteWorkspaceStats}
+              graphifyStats={graphifyStats}
+              graphifyLoading={graphifyLoading}
+              loading={loadingFiles}
+              syncingLive={chatStreaming}
+              lastAssistantMessage={
+                [...chatMessages].reverse().find((m) => m.role === 'assistant') || null
+              }
+              onRefresh={() => void handleLoadFiles(openCodeContainerRoot, { refreshStats: true })}
+              onRefreshGraphify={() => void handleRefreshGraphify(true)}
+              onOpenFile={(p) => void handleOpenFile(p)}
+            />
+          </>
         )}
 
+        {/* Show the separate A30 Senior AI chat panel ONLY when using the A30 engine */}
+        {codeEngine === 'a30' && (
+          <>
         {/* Pinned Project Goal & Linked Context Files */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
           <div className="lg:col-span-7 min-w-0 flex items-center gap-2 px-3 py-2 rounded-lg bg-[#05080C] border border-emerald-500/20 focus-within:border-emerald-400">
@@ -1971,7 +2507,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               onChange={(e) =>
                 updateCodeBuffer((prev) => ({ ...prev, projectGoal: e.target.value }))
               }
-              placeholder={`Objetivo do projeto "${activeSession.name}" (ex: painel web para preÃ§o do Bitcoin em tempo real)...`}
+              placeholder={`Objetivo do projeto "${activeSession.name}" (ex: painel web para preço do Bitcoin em tempo real)...`}
               className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
           </div>
@@ -1981,8 +2517,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               <Link2 className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">
                 {codeBuffer.linkedFiles.length > 0
-                  ? `${codeBuffer.linkedFiles.length} arquivo(s) na memÃ³ria da sessÃ£o`
-                  : 'Nenhum arquivo de referÃªncia fixado'}
+                  ? `${codeBuffer.linkedFiles.length} arquivo(s) na memória da sessão`
+                  : 'Nenhum arquivo de referência fixado'}
               </span>
             </div>
             {(chatMessages.length > 0 || codeBuffer.history.length > 0 || codeBuffer.projectGoal || codeBuffer.linkedFiles.length > 0) && (
@@ -2045,7 +2581,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             {chatMessages.length === 0 && !chatStreaming ? (
               <div className="py-2">
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Converse como faria com um engenheiro sÃªnior em portuguÃªs. Posso planejar a arquitetura com vocÃª, pesquisar APIs/fÃ³runs/GitHub na web, criar subpastas em <span className="font-mono text-emerald-300">{activeWorkspaceRoot}</span> ou usar <span className="font-mono text-emerald-300">&gt;_ SugestÃµes</span> acima da barra.
+                  Converse como faria com um engenheiro sênior em português. Posso planejar a arquitetura com você, pesquisar APIs/fóruns/GitHub na web, criar subpastas em <span className="font-mono text-emerald-300">{sessionWorkspaceRoot}</span> ou usar <span className="font-mono text-emerald-300">&gt;_ Sugestões</span> acima da barra.
                 </p>
               </div>
             ) : (
@@ -2070,8 +2606,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                     <div className="flex items-center justify-between gap-2 mb-1.5 font-mono text-[10px]">
                       <span className={msg.role === 'user' ? 'text-emerald-300' : 'text-slate-400'}>
                         {msg.role === 'user'
-                          ? `VOCÃŠ // ${timeStr}`
-                          : `A30_DEV // ${(msg.model || 'NIM').split('/').pop()} Â· ${timeStr}`}
+                          ? `VOCÊ // ${timeStr}`
+                          : `A30_DEV // ${(msg.model || 'NIM').split('/').pop()} · ${timeStr}`}
                       </span>
                       <div className="flex items-center gap-2">
                         {msg.role === 'assistant' && msg.cacheHit && (
@@ -2163,9 +2699,9 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                         <span className="truncate">
                           [EXEC] {st.name}
                           {typeof st.args?.caminho === 'string'
-                            ? ` â†’ ${st.args.caminho}`
+                            ? ` → ${st.args.caminho}`
                             : typeof st.args?.query === 'string'
-                              ? ` â†’ "${st.args.query}"`
+                              ? ` → "${st.args.query}"`
                               : ''}
                         </span>
                         <span className="text-[10px] text-slate-400 shrink-0">
@@ -2195,7 +2731,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
           >
             {isDragging && (
               <div className="px-3 py-2 rounded-lg border border-dashed border-emerald-400 bg-emerald-500/10 text-[11px] font-mono text-emerald-300 text-center">
-                Solte prints, diagramas, cÃ³digo ou logs para o Engenheiro IA analisar
+                Solte prints, diagramas, código ou logs para o Engenheiro IA analisar
               </div>
             )}
             <AttachmentPreviewTray
@@ -2238,7 +2774,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onPaste={handlePaste}
-                  placeholder="Converse com o Engenheiro IA, cole prints (Ctrl+V) ou envie arquivos de referÃªncia..."
+                  placeholder="Converse com o Engenheiro IA, cole prints (Ctrl+V) ou envie arquivos de referência..."
                   className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-lg bg-[#080D12] border border-emerald-500/25 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
                 />
               </div>
@@ -2261,7 +2797,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   type="button"
                   onClick={() => void handleQuickCodegen(false)}
                   disabled={generating || chatStreaming || !prompt.trim()}
-                  title="Gera ou refina apenas o arquivo aberto no editor em 1 chamada rÃ¡pida"
+                  title="Gera ou refina apenas o arquivo aberto no editor em 1 chamada rápida"
                   className="min-h-[44px] px-3 rounded-lg border border-emerald-500/25 bg-[#080D12] hover:border-emerald-400/50 disabled:opacity-40 text-emerald-200 text-xs font-mono font-medium flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
@@ -2274,155 +2810,60 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
 
         {(explanation || codeBuffer.architectureNotes) && lastCacheHit && (
           <div className="px-3 py-2 rounded-lg bg-[#05080C] border border-emerald-500/20 font-mono text-xs text-emerald-300">
-            CACHE LOCAL NVIDIA ativo na Ãºltima resposta.
+            CACHE LOCAL NVIDIA ativo na última resposta.
           </div>
+        )}
+          </>
         )}
       </section>
 
       {/* Main Split: Workspace File Tree + Editor & Preview/Console */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* Host Workspace Explorer */}
-        <aside className="lg:col-span-3 min-w-0 rounded-xl border border-emerald-500/20 bg-[#080D12]/95 flex flex-col max-h-[760px] divide-y divide-emerald-500/15">
-          <div className="p-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <FolderOpen className="w-4 h-4 text-emerald-400" />
-                <span>Explorer do Workspace</span>
-              </span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  title="Novo arquivo"
-                  onClick={() => {
-                    setShowNewItemForm((v) => (v === 'file' ? null : 'file'));
-                    setNewItemPath('');
-                  }}
-                  className="min-h-[32px] min-w-[32px] rounded border border-emerald-500/20 bg-[#05080C] hover:bg-emerald-500/10 text-slate-300 flex items-center justify-center"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="Nova pasta"
-                  onClick={() => {
-                    setShowNewItemForm((v) => (v === 'folder' ? null : 'folder'));
-                    setNewItemPath('');
-                  }}
-                  className="min-h-[32px] min-w-[32px] rounded border border-emerald-500/20 bg-[#05080C] hover:bg-emerald-500/10 text-slate-300 flex items-center justify-center"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleLoadFiles()}
-                  disabled={(codeEngine !== 'opencode' && !hostStatus.online) || loadingFiles}
-                  className="min-h-[32px] px-2 rounded border border-emerald-500/20 bg-[#05080C] hover:bg-emerald-500/10 disabled:opacity-40 text-xs text-slate-300 flex items-center gap-1"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingFiles ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={browsePath}
-                onChange={(e) => setBrowsePath(e.target.value)}
-                className="flex-1 min-w-0 min-h-[36px] px-2.5 rounded-md bg-[#05080C] border border-emerald-500/20 font-mono text-[11px] text-slate-200 focus:outline-none focus:border-emerald-400"
-              />
-              {browsePath !== activeWorkspaceRoot && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBrowsePath(activeWorkspaceRoot);
-                    void handleLoadFiles(activeWorkspaceRoot);
-                  }}
-                  className="min-h-[36px] px-2 rounded-md border border-emerald-500/20 bg-[#05080C] hover:bg-emerald-500/10 text-[10px] text-emerald-300 shrink-0"
-                >
-                  Raiz
-                </button>
-              )}
-            </div>
-
-            {showNewItemForm && (
-              <form onSubmit={handleCreateWorkspaceItem} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={newItemPath}
-                  onChange={(e) => setNewItemPath(e.target.value)}
-                  placeholder={
-                    showNewItemForm === 'folder'
-                      ? 'Ex: src/components'
-                      : 'Ex: index.html ou src/app.py'
-                  }
-                  autoFocus
-                  className="flex-1 min-w-0 min-h-[34px] px-2 rounded bg-[#05080C] border border-emerald-500/40 font-mono text-[11px] text-slate-100 focus:outline-none focus:border-emerald-400"
-                />
-                <button
-                  type="submit"
-                  className="min-h-[34px] px-2.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
-                >
-                  Criar
-                </button>
-              </form>
-            )}
-          </div>
-
-          <div className="flex-1 overflow-y-auto divide-y divide-emerald-500/15 min-h-[220px]">
-            {hostFiles.length === 0 ? (
-              <div className="p-4 text-center text-xs text-slate-400">
-                {codeEngine === 'opencode'
-                  ? 'Workspace OpenCode vazio. Os arquivos criados pelo modelo aparecerão aqui automaticamente.'
-                  : hostStatus.online
-                    ? 'Pasta do workspace ainda vazia. Peça ao Engenheiro IA para criar os arquivos e pastas do projeto.'
-                    : 'Conecte o hospedeiro para navegar nos arquivos remotos.'}
-              </div>
-            ) : (
-              hostFiles.map((item) => {
-                const isSelected = item.caminho === codeBuffer.filePath;
-                return (
-                  <div
-                    key={item.caminho}
-                    style={{ paddingLeft: String(Math.min(Math.max(item.relativo.split('/').length - 1, 0), 8) * 12 + 10) + 'px' }}
-                    className={`px-2.5 py-1.5 flex items-center justify-between gap-1.5 ${
-                      isSelected ? 'bg-emerald-500/10' : 'hover:bg-emerald-500/5'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (item.tipo === 'file') {
-                          void handleOpenFile(item.caminho);
-                        } else {
-                          setBrowsePath(item.caminho);
-                          void handleLoadFiles(item.caminho);
-                        }
-                      }}
-                      className="flex-1 min-w-0 min-h-[34px] flex items-center gap-2 text-left text-xs text-slate-300"
-                    >
-                      {item.tipo === 'dir' ? (
-                        <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      ) : (
-                        <FileCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      )}
-                      <span className="truncate font-mono text-[11px]">{item.relativo}</span>
-                    </button>
-                    {item.tipo === 'file' && (
-                      <button
-                        type="button"
-                        title="Fixar arquivo no contexto do Engenheiro IA"
-                        onClick={() => void handlePinContextFile(item.caminho)}
-                        className="min-h-[30px] min-w-[30px] rounded border border-emerald-500/20 hover:border-emerald-500/40 text-slate-400 hover:text-emerald-300 flex items-center justify-center shrink-0"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </aside>
+        <WorkspaceTreeExplorer
+          rootPath={activeWorkspaceRoot}
+          browsePath={browsePath}
+          items={visibleExplorerFiles}
+          activeFilePath={codeBuffer.filePath}
+          expandedDirs={expandedDirs}
+          markers={fileMarkers}
+          loading={loadingFiles}
+          canInteract={useOpenCodeLocalFs || hostStatus.online}
+          showPinButton={codeEngine === 'a30'}
+          showNewItemForm={showNewItemForm}
+          newItemPath={newItemPath}
+          projects={codeEngine === 'opencode' ? projectFolders : undefined}
+          activeProject={codeEngine === 'opencode' ? resolvedProject : ''}
+          onSelectProject={codeEngine === 'opencode' ? handleSelectProject : undefined}
+          showHidden={showHiddenFiles}
+          onToggleShowHidden={() => setShowHiddenFiles((v) => !v)}
+          hiddenCount={hiddenCount}
+          onToggleDir={(relDir, fullPath) => {
+            setExpandedDirs((prev) => {
+              const next = new Set(prev);
+              if (next.has(relDir)) next.delete(relDir);
+              else next.add(relDir);
+              return next;
+            });
+            setBrowsePath(fullPath);
+          }}
+          onSetExpandedDirs={setExpandedDirs}
+          onSelectRoot={() => {
+            setBrowsePath(activeWorkspaceRoot);
+            void handleLoadFiles(openCodeContainerRoot, { refreshStats: true });
+          }}
+          onNavigateBreadcrumb={(targetPath) => setBrowsePath(targetPath)}
+          onOpenFile={(p) => void handleOpenFile(p)}
+          onPinFile={(p) => void handlePinContextFile(p)}
+          onRefresh={() => void handleLoadFiles(openCodeContainerRoot, { refreshStats: true })}
+          onClearMarkers={() => setFileMarkers({})}
+          onToggleNewItemForm={(kind) => {
+            setShowNewItemForm((v) => (v === kind ? null : kind));
+            setNewItemPath('');
+          }}
+          onChangeNewItemPath={setNewItemPath}
+          onSubmitNewItem={handleCreateWorkspaceItem}
+        />
 
         {/* Code Editor, Preview Web & Console */}
         <section className="lg:col-span-9 min-w-0 rounded-xl border border-emerald-500/20 bg-[#080D12]/95 flex flex-col overflow-hidden">
@@ -2495,7 +2936,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleSaveToHost()}
-                disabled={(codeEngine !== 'opencode' && !hostStatus.online) || saving}
+                disabled={!hostStatus.online || saving}
                 className="min-h-[40px] px-3 rounded-lg border border-emerald-500/20 bg-[#04070A] hover:bg-emerald-500/10 disabled:opacity-40 text-xs text-slate-200 flex items-center gap-1.5"
               >
                 <Save className="w-3.5 h-3.5" />
@@ -2532,8 +2973,8 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                   <ShieldCheck className="w-4 h-4 shrink-0" />
                   <span>
                     {lastHealNotice.healed
-                      ? 'A30SelfHealingEngine aplicou correÃ§Ã£o automÃ¡tica no hospedeiro'
-                      : 'A30SelfHealingEngine detectou falha e preparou diagnÃ³stico'}
+                      ? 'A30SelfHealingEngine aplicou correção automática no hospedeiro'
+                      : 'A30SelfHealingEngine detectou falha e preparou diagnóstico'}
                   </span>
                 </div>
                 {!lastHealNotice.healed && lastHealNotice.patchedCode && (
@@ -2542,7 +2983,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                     onClick={handleApplySuggestedPatch}
                     className="px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-semibold text-[11px]"
                   >
-                    Aplicar CorreÃ§Ã£o Sugerida
+                    Aplicar Correção Sugerida
                   </button>
                 )}
               </div>
@@ -2611,7 +3052,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 >
                   <Code2 className="w-3.5 h-3.5" />
                   <span>
-                    SaÃ­da
+                    Saída
                     {codeBuffer.lastRunError ? ' (Erro)' : ''}
                   </span>
                 </button>
@@ -2716,7 +3157,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                 <div className="p-3.5 space-y-2.5 font-mono text-xs bg-[#04070A] max-h-56 min-h-[150px] overflow-y-auto">
                   {terminalLog.length === 0 ? (
                     <div className="text-slate-500 py-5 text-center font-sans text-xs">
-                      Terminal da sessÃ£o "{activeSession.name}": rode comandos no Termux, Root (su) ou Background. Se algum script falhar e Auto-Cura estiver ligada, o sistema diagnostica e corrige automaticamente.
+                      Terminal da sessão "{activeSession.name}": rode comandos no Termux, Root (su) ou Background. Se algum script falhar e Auto-Cura estiver ligada, o sistema diagnostica e corrige automaticamente.
                     </div>
                   ) : (
                     terminalLog.map((entry, idx) => (
@@ -2759,7 +3200,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
                       type="text"
                       value={cmdInput}
                       onChange={(e) => setCmdInput(e.target.value)}
-                      placeholder={`ls -la ${activeWorkspaceRoot}`}
+                      placeholder={`ls -la ${sessionWorkspaceRoot}`}
                       className="flex-1 min-w-0 min-h-[42px] px-3 py-2 rounded-lg bg-[#04070A] border border-emerald-500/25 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
                     />
                     <button
@@ -2777,7 +3218,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
               <div className="p-3.5 min-h-[150px] max-h-60 overflow-y-auto bg-[#04070A]">
                 {codeBuffer.lastRunOutput === undefined ? (
                   <p className="text-xs text-slate-500 py-5 text-center">
-                    Clique em "Executar" acima para rodar o arquivo desta sessÃ£o no celular hospedeiro e visualizar a saÃ­da aqui.
+                    Clique em "Executar" acima para rodar o arquivo desta sessão no celular hospedeiro e visualizar a saída aqui.
                   </p>
                 ) : (
                   <pre className="font-mono text-xs text-slate-200 whitespace-pre-wrap break-words">

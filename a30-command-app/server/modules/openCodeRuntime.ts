@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { OpenCode } from '@opencode/client';
 import { getGambiarraModels } from './gambiarraRuntime.ts';
+import { buildGambiarraSessionPermissions } from '../../serverSecurity/policyGate.ts';
+import { extractOpenCodeAssistantResponse } from './openCodeResponse.ts';
 import {
   buildSoftwareEngineeringContext,
   finalizeEngineeringState,
@@ -28,6 +30,16 @@ let startup: Promise<void> | null = null;
 const sessions = new Map<string, string>();
 const UI_ACCESS_TOKEN = crypto.randomBytes(32).toString('hex');
 const GAMBIARRA_BRIDGE_API_KEY = process.env.A30_OPENCODE_BRIDGE_KEY || crypto.randomBytes(32).toString('hex');
+
+function buildOpenCodeSessionPermissions(agent: 'build' | 'plan') {
+  const permissions = buildGambiarraSessionPermissions();
+  if (agent !== 'plan') return permissions;
+  const readOnlyActions = new Set(['edit', 'write', 'patch', 'apply_patch', 'bash', 'shell', 'delete', 'move', 'rename']);
+  return [
+    ...permissions.filter((permission) => !readOnlyActions.has(permission.action)),
+    ...Array.from(readOnlyActions, (action) => ({ action, resource: '*', effect: 'deny' as const })),
+  ];
+}
 
 
 const workspaceRoots = new Map<string, string>();
@@ -177,21 +189,24 @@ async function ensureGambiarraProviderConfig(
   delete config.provider;
   const catalog = await getGambiarraModels();
   const models: Record<string, any> = {};
-  for (const model of catalog.filter((item) => item.enabled)) {
+  for (const model of catalog.filter((item) => item.enabled && item.status === 'active')) {
     const modelRef = model.providerID + '/' + model.id;
     const modelKey = 'm_' + Buffer.from(modelRef).toString('base64url');
     const limit = model.limit || {};
     models[modelKey] = {
       name: model.name,
       modelID: modelRef,
-      capabilities: { tools: model.capabilities.tools === true, input: ['text'], output: ['text'] },
+      // A30 translates tool calls through its text protocol, so expose tools even when the upstream model lacks native function-calling.
+      capabilities: { tools: true, input: ['text'], output: ['text'] },
       limit: {
         context: Number(limit.context) > 0 ? Number(limit.context) : 128000,
         output: Number(limit.output) > 0 ? Number(limit.output) : 8192,
       },
     };
   }
-  if (Object.keys(models).length === 0) throw new Error('O GambiarraFree não retornou modelos habilitados para o OpenCode.');  providers['a30-gambiarra'] = {
+  models['a30-auto'] = { name: 'Auto - Fila inteligente A30', modelID: 'a30-auto', capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: 128000, output: 8192 } };
+  if (Object.keys(models).length === 1) throw new Error('O GambiarraFree n?o retornou modelos habilitados para o OpenCode.');
+  providers['a30-gambiarra'] = {
     name: 'GambiarraFree (A30)',
     package: '@opencode/ai/providers/openai-compatible',
     env: ['A30_OPENCODE_BRIDGE_KEY'],
@@ -259,7 +274,9 @@ export async function ensureOpenCode(): Promise<void> {
       throw new Error(`CLI OpenCode não encontrado: ${CLI_PATH}. Reinstale @opencode/cli globalmente.`);
     }
     fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
-    await ensureGambiarraProviderConfig();
+    // Callers configure the session-scoped A30 provider URL before starting OpenCode.
+    // Rewriting opencode.json here would replace that URL with a global one and can
+    // trigger a live config reload while the authenticated server is starting.
     password = crypto.randomBytes(32).toString('hex');
     processRef = spawn(CLI_PATH, [
       'serve', '--hostname', HOST, '--port', String(PORT),
@@ -354,6 +371,8 @@ export async function runOpenCodePrompt(input: {
   a30SessionId: string;
   prompt: string;
   projectName?: string;
+  agent?: 'build' | 'plan';
+  model?: string;
   language?: string;
   currentFile?: string;
   currentCode?: string;
@@ -367,6 +386,8 @@ export async function runOpenCodePrompt(input: {
   }
 
   const workspaceRoot = makeWorkspaceRoot(a30Id, input.projectName || 'Projeto');
+  const selectedAgent = input.agent === 'plan' ? 'plan' : 'build';
+  const sessionPermissions = buildOpenCodeSessionPermissions(selectedAgent);
   const projectProviderURL = 'http://127.0.0.1:3000/api/opencode-gambiarra/' + encodeURIComponent(a30Id) + '/v1';
   await ensureGambiarraProviderConfig(path.join(workspaceRoot, 'opencode.json'), projectProviderURL);
   await ensureOpenCode();
@@ -375,11 +396,26 @@ export async function runOpenCodePrompt(input: {
   if (!openSessionId) {
     const created = await api.session.create({
       title: `A30 Code Studio · ${String(input.projectName || 'Novo projeto').slice(0, 90)}`,
-      agent: 'build',
+      agent: selectedAgent,
       location: { directory: workspaceRoot },
+      permissions: sessionPermissions,
     });
     openSessionId = created.id;
     sessions.set(a30Id, openSessionId);
+  }
+
+  await api.session.switchAgent({ sessionID: openSessionId, agent: selectedAgent });
+  await api.session.update({ sessionID: openSessionId, permissions: sessionPermissions });
+  const requestedModel = String(input.model || '').replace(/^gambiarra::/, '').trim();
+  if (/^(?:auto|a30-auto)$/i.test(requestedModel)) {
+    await api.session.switchModel({ sessionID: openSessionId, model: { providerID: 'a30-gambiarra', id: 'a30-auto' } });
+  } else if (requestedModel) {
+    const catalog = await getGambiarraModels();
+    const selectedModel = catalog.find((item) => item.providerID + '/' + item.id === requestedModel && item.enabled && item.status === 'active');
+    if (!selectedModel) throw new Error('GAMBIARRA_MODEL_NOT_FOUND: modelo n?o ativo no cat?logo GambiarraFree: ' + requestedModel);
+    const modelRef = selectedModel.providerID + '/' + selectedModel.id;
+    const modelKey = 'm_' + Buffer.from(modelRef).toString('base64url');
+    await api.session.switchModel({ sessionID: openSessionId, model: { providerID: 'a30-gambiarra', id: modelKey } });
   }
 
   const projectsBefore = inventoryWorkspace(workspaceRoot);
@@ -405,10 +441,36 @@ export async function runOpenCodePrompt(input: {
     engineering.context,
   ].filter(Boolean).join('\n');
 
-  await api.session.prompt({
+  const baselineResponse = await api.message.list({ sessionID: openSessionId, limit: 30 } as any);
+  const baselineItems = Array.isArray((baselineResponse as any)?.data)
+    ? (baselineResponse as any).data
+    : [];
+  const baselineIds = new Set<string>(
+    baselineItems.map((item: any) => String(item?.id || '').trim()).filter(Boolean)
+  );
+
+  // session.prompt only queues the user turn. Wait for the actual assistant
+  // completion before reading messages or allowing the A30 task to complete.
+  const submitted = await api.session.prompt({
     sessionID: openSessionId,
     text: context,
   });
+  if (!submitted?.id || submitted.sessionID !== openSessionId) {
+    throw new Error('OPENCODE_PROMPT_NOT_ACCEPTED: OpenCode não confirmou a entrada da solicitação.');
+  }
+  await api.experimental.session.wait(
+    { sessionID: openSessionId },
+    { signal: AbortSignal.timeout(15 * 60_000) },
+  );
+
+  const messages = await api.message.list({ sessionID: openSessionId, limit: 30 } as any);
+  const assistant = extractOpenCodeAssistantResponse(messages, baselineIds);
+  if (assistant.error || assistant.finish === 'error') {
+    throw new Error('OPENCODE_EXECUTION_FAILED: ' + (assistant.error || 'o agente encerrou com erro.'));
+  }
+  if (!assistant.text) {
+    throw new Error('OPENCODE_EMPTY_RESULT: OpenCode terminou sem produzir uma resposta verificável.');
+  }
 
   const projectsAfter = inventoryWorkspace(workspaceRoot);
   const completedState = finalizeEngineeringState({
@@ -419,17 +481,10 @@ export async function runOpenCodePrompt(input: {
   });
   saveEngineeringState(workspaceRoot, completedState);
 
-  const messages = await api.message.list({ sessionID: openSessionId, limit: 30 } as any);
-  const items = Array.isArray(messages) ? messages : (messages as any).data || [];
-  const latest = [...items].reverse().find((item: any) => item?.info?.role === 'assistant' || item?.role === 'assistant');
-  const parts = latest?.parts || latest?.content || [];
-  const answer = Array.isArray(parts)
-    ? parts.filter((part: any) => part?.type === 'text').map((part: any) => String(part.text || '')).join('\n').trim()
-    : typeof latest?.text === 'string' ? latest.text : '';
   return {
     sessionId: openSessionId,
-    text: answer || 'OpenCode concluiu a solicitação. Consulte o workspace para ver os arquivos criados.',
+    text: assistant.text,
     workspaceRoot,
-    model: latest?.info?.model?.modelID || latest?.model,
+    ...(assistant.model ? { model: assistant.model } : {}),
   };
 }

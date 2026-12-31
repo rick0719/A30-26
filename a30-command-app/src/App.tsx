@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Network,
   Plug,
+  ShieldCheck,
   Search,
   Server,
   Video,
@@ -20,6 +21,9 @@ import {
 import type { MemoryModalSectionTab } from './components/CommandPaletteModal';
 import { trimMessagesForStorage } from './components/ChatAttachmentControls';
 
+const PolicyGateView = lazy(() =>
+  import('./components/PolicyGateView').then((m) => ({ default: m.PolicyGateView }))
+);
 const CodeStudioView = lazy(() =>
   import('./components/CodeStudioView').then((m) => ({ default: m.CodeStudioView }))
 );
@@ -66,6 +70,7 @@ import {
   type SymbiosisAlert,
 } from './lib/symbiosisClient';
 import { useA30Realtime } from './lib/useA30Realtime';
+import { useVisibilityPolling } from './lib/useVisibilityPolling';
 import { useSessionPersistedState } from './lib/useSessionState';
 import type {
   A30ProjectDecision,
@@ -178,6 +183,7 @@ const NAV_ITEMS: Array<{
   { id: 'connectors', label: 'Conectores', mobileLabel: 'Conect.', icon: Plug },
   { id: 'host', label: 'Hospedeiro', mobileLabel: 'Host', icon: Server },
   { id: 'architecture', label: 'Inteligência da Arquitetura', mobileLabel: 'Grafo', icon: Network },
+  { id: 'policygate', label: 'PolicyGate', mobileLabel: 'PolicyGate', icon: ShieldCheck },
 ];
 
 export default function App() {
@@ -226,50 +232,45 @@ export default function App() {
   const [watchdogAlert, setWatchdogAlert] = useState<SymbiosisAlert | null>(null);
   const [externalDashPrompt, setExternalDashPrompt] = useState<{ id: string; text: string } | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      const list = await fetchSymbiosisAlerts();
-      if (!active) return;
-      setWatchdogAlert(list[0] || null);
-    };
-    void poll();
-    const id = window.setInterval(() => {
-      void poll();
-    }, 20_000);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
+  const pollWatchdogAlerts = useCallback(async () => {
+    const list = await fetchSymbiosisAlerts();
+    setWatchdogAlert(list[0] || null);
   }, []);
+  useVisibilityPolling(pollWatchdogAlerts, 20_000);
 
-  const [selectedModel, setSelectedModel] = useSessionPersistedState<string>('a30_gambiarra_selected_model', 'gambiarra::opencode/deepseek-v4.1-flash-free');
-  const [gambiarraModels, setGambiarraModels] = useState<Array<{ id: string; providerID: string; name: string; enabled: boolean; status: string }>>([]);
+  const [selectedModel, setSelectedModel] = useSessionPersistedState<string>(
+    'a30_gambiarra_selected_model',
+    'gambiarra::auto'
+  );
+  const [gambiarraModels, setGambiarraModels] = useState<
+    Array<{ id: string; providerID: string; name: string; enabled: boolean; status: string }>
+  >([]);
   const [modelCatalogError, setModelCatalogError] = useState('');
   const [browserFrame, setBrowserFrame] = useState<BrowserFrame | null>(null);
+  const hasAiProvider = Boolean(
+    sessionStatus?.hasNvidiaKey || gambiarraModels.length > 0 || selectedModel.startsWith('gambiarra::')
+  );
 
-  useEffect(() => {
-    let active = true;
-    const refreshModelCatalog = async () => {
-      try {
-        const result = await api.getGambiarraModels();
-        if (!active) return;
-        const available = (result.models || []).filter((item) => item.enabled && item.status === 'active');
-        setGambiarraModels(available);
-        setModelCatalogError(available.length ? '' : 'Nenhum modelo Gambiarra ativo.');
-        setSelectedModel((current) => {
-          if (available.some((item) => `gambiarra::${item.providerID}/${item.id}` === current)) return current;
-          const preferred = available.find((item) => item.id.toLowerCase().includes('deepseek-v4.1-flash-free')) || available[0];
-          return preferred ? `gambiarra::${preferred.providerID}/${preferred.id}` : current;
-        });
-      } catch (error) {
-        if (active) setModelCatalogError(error instanceof Error ? error.message : 'Falha ao carregar modelos Gambiarra.');
-      }
-    };
-    void refreshModelCatalog();
-    const timer = window.setInterval(() => void refreshModelCatalog(), 60_000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [sessionToken]);
+  const refreshModelCatalog = useCallback(async () => {
+    try {
+      const result = await api.getGambiarraModels();
+      const available = (result.models || []).filter((item) => item.enabled && item.status === 'active');
+      setGambiarraModels(available);
+      setModelCatalogError(available.length ? '' : 'Nenhum modelo Gambiarra ativo.');
+      setSelectedModel((current) => {
+        if (current === 'gambiarra::auto') return current;
+        if (available.some((item) => `gambiarra::${item.providerID}/${item.id}` === current)) return current;
+        const preferred =
+          available.find((item) => item.id.toLowerCase().includes('deepseek-v4.1-flash-free')) || available[0];
+        return preferred ? `gambiarra::${preferred.providerID}/${preferred.id}` : current;
+      });
+    } catch (error) {
+      setModelCatalogError(error instanceof Error ? error.message : 'Conecte seu PC Windows para carregar modelos Gambiarra.');
+    }
+  }, [setSelectedModel]);
+  useVisibilityPolling(refreshModelCatalog, 60_000, {
+    enabled: Boolean(sessionToken || hostStatus.online),
+  });
   const [skills, setSkills] = useState<A30Skill[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsSyncedFromHost, setSkillsSyncedFromHost] = useState(false);
@@ -648,13 +649,10 @@ export default function App() {
     refreshUnifiedMemory,
   ]);
 
-  useEffect(() => {
-    if (!sessionStatus?.hostConfigured || bridgeStatus.hostWsConnected) return;
-    const timer = setInterval(() => {
-      refreshHostAndTelemetry();
-    }, 25000);
-    return () => clearInterval(timer);
-  }, [sessionStatus?.hostConfigured, bridgeStatus.hostWsConnected, refreshHostAndTelemetry]);
+  useVisibilityPolling(refreshHostAndTelemetry, 25_000, {
+    enabled: Boolean(sessionStatus?.hostConfigured && !bridgeStatus.hostWsConnected),
+    immediate: false,
+  });
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip bg-transparent text-slate-100 flex flex-col lg:flex-row">
@@ -805,19 +803,26 @@ export default function App() {
               <Bot className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
               <select
                 aria-label="Modelo de IA global Gambiarra"
-                title={modelCatalogError || 'Modelo de IA compartilhado em todas as abas'}
+                title={modelCatalogError || 'Modelo Gambiarra compartilhado em todas as abas (leitura, escrita e tool-calls)'}
                 value={selectedModel}
                 onChange={(event) => setSelectedModel(event.target.value)}
                 className="min-h-[30px] max-w-[150px] sm:max-w-[230px] min-w-0 bg-transparent text-[10px] sm:text-xs text-cyan-100 outline-none"
               >
-                {gambiarraModels.length === 0 && <option value={selectedModel}>Gambiarra · carregando</option>}
+                {gambiarraModels.length === 0 && (
+                  <option value={selectedModel}>
+                    {modelCatalogError ? 'Gambiarra · conecte o host' : 'Gambiarra · carregando'}
+                  </option>
+                )}
+                <option value="gambiarra::auto">Auto ? fila inteligente A30 (benchmark + fallback)</option>
                 {gambiarraModels.map((item) => (
                   <option key={`${item.providerID}/${item.id}`} value={`gambiarra::${item.providerID}/${item.id}`}>
                     {item.name} · {item.providerID}
                   </option>
                 ))}
               </select>
-              <span className="hidden xl:inline text-[9px] text-slate-500">{gambiarraModels.length} ativos</span>
+              {gambiarraModels.length > 0 && (
+                <span className="hidden xl:inline text-[9px] text-slate-500">{gambiarraModels.length} ativos</span>
+              )}
             </label>
             <button
               type="button"
@@ -1008,7 +1013,7 @@ export default function App() {
                 codeBuffer={activeCodeSession.codeBuffer}
                 codeTerminalLog={activeCodeSession.terminalLog}
                 skills={skills}
-                hasNvidiaKey={Boolean(sessionStatus?.hasNvidiaKey)}
+                hasNvidiaKey={hasAiProvider}
                 serverMemory={dashboardMemory}
                 onServerMemoryUpdated={setDashboardMemory}
                 onSkillUpdated={() => {
@@ -1039,7 +1044,7 @@ export default function App() {
             {activeTab === 'code' && (
               <CodeStudioView
                 hostStatus={hostStatus}
-                hasNvidiaKey={Boolean(sessionStatus?.hasNvidiaKey)}
+                hasNvidiaKey={hasAiProvider}
                 selectedModel={selectedModel}
                 onSelectModel={setSelectedModel}
                 gambiarraModels={gambiarraModels}
@@ -1057,7 +1062,7 @@ export default function App() {
             {activeTab === 'skills' && (
               <SkillsManagerView
                 hostStatus={hostStatus}
-                hasNvidiaKey={Boolean(sessionStatus?.hasNvidiaKey)}
+                hasNvidiaKey={hasAiProvider}
                 selectedModel={selectedModel}
                 skills={skills}
                 skillsLoading={skillsLoading}
@@ -1074,7 +1079,7 @@ export default function App() {
             {activeTab === 'connectors' && (
               <ConnectorsView
                 hostStatus={hostStatus}
-                hasNvidiaKey={Boolean(sessionStatus?.hasNvidiaKey)}
+                hasNvidiaKey={hasAiProvider}
                 selectedModel={selectedModel}
                 projectMemory={projectMemory}
                 onNavigateTab={setActiveTab}
@@ -1087,6 +1092,8 @@ export default function App() {
             {activeTab === 'videocall' && <YouTubeStudioView selectedModel={selectedModel} />}
 
             {activeTab === 'architecture' && <CodeArchitectureView />}
+
+            {activeTab === 'policygate' && <PolicyGateView />}
 
             {activeTab === 'host' && (
               <HostConnectionView

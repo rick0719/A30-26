@@ -1816,6 +1816,9 @@ export const DashboardAgentView: React.FC<DashboardAgentViewProps> = ({
                 }}
                 className="min-h-[40px] w-full sm:w-auto max-w-full min-w-0 px-3 py-1.5 rounded-lg bg-[#080D12] border border-emerald-500/20 text-xs text-slate-200 focus:outline-none focus:border-emerald-400"
               >
+                {gambiarraModels.length === 0 && (
+                  <option value={selectedModel}>Gambiarra · {selectedModel.replace('gambiarra::', '')}</option>
+                )}
                 {gambiarraModels.map((m) => (
                   <option key={`${m.providerID}/${m.id}`} value={`gambiarra::${m.providerID}/${m.id}`}>
                     {m.name} · {m.providerID}
@@ -1835,7 +1838,7 @@ export const DashboardAgentView: React.FC<DashboardAgentViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (customModel.trim()) onSelectModel(`gambiarra::${customModel.trim()}`);
+                    if (customModel.trim()) onSelectModel(`gambiarra::${customModel.trim().replace(/^gambiarra::/, '')}`);
                     setShowCustomModel(false);
                   }}
                   className="min-h-[40px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white whitespace-nowrap"

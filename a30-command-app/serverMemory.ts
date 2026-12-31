@@ -18,6 +18,7 @@ import type {
   WorkspaceTab,
 } from './src/types/a30.ts';
 import { safeSlice } from './src/lib/skillHelpers.ts';
+import { formatEpisodicMemoryPromptEntry } from './server/modules/memoryContextSafety.ts';
 import { resolveSignal9Diagnostic } from './server/modules/serverDiagnostics.ts';
 
 const require = createRequire(import.meta.url);
@@ -1304,16 +1305,7 @@ export function buildUnifiedMemoryPromptBlock(opts: {
   if (queryMatches && queryMatches.episodic.length > 0) {
     lines.push('Lembranças relevantes de sessões anteriores (busca indexada):');
     for (const hit of queryMatches.episodic.slice(0, 4)) {
-      const dateStr = new Date(hit.timestamp).toLocaleString('pt-BR', {
-        timeZone: 'America/Sao_Paulo',
-        day: '2-digit',
-        month: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      lines.push(
-        `- [${hit.tab} · ${dateStr} · ${hit.role}] ${safeSlice(hit.snippet || hit.content, 0, 220)}`
-      );
+      lines.push(formatEpisodicMemoryPromptEntry(hit));
     }
   }
 

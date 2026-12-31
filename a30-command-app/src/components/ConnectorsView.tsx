@@ -1334,7 +1334,6 @@ export const ConnectorsView: React.FC<ConnectorsViewProps> = ({
         </div>
       )}
 
-
       {/* 4-Channel Live Status Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl border border-emerald-500/20 bg-[#080D12]/95 p-4 flex items-center justify-between gap-3">

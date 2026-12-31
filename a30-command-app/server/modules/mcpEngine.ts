@@ -8,6 +8,7 @@
 import path from 'path';
 import { readJsonFileSafe, writeJsonFileAtomic } from './atomicStore.ts';
 import { applyUnifiedDiff } from './applyPatch.ts';
+import { classifyRequestedOperationText, isReadOnlyMcpTool, validateExternalMcpEndpointUrl } from '../../serverSecurity/policyGate.ts';
 import {
   findCodeGraphCycles,
   findCodeGraphImpact,
@@ -286,16 +287,7 @@ class A30MCPEngine {
   }
 
   listGambiarraBridgeTools(): MCPToolDefinition[] {
-    const allowed = new Set([
-      'a30_time_context', 'a30_hybrid_search', 'a30_traces_summary', 'a30_cost_summary',
-      'a30_morning_digest', 'a30_workflows_list', 'a30_apply_patch_preview',
-      'a30_superpowers_status', 'a30_superpowers_playbook', 'a30_superpowers_plan_template', 'a30_karpathy_principles',
-      'a30_code_graph_status', 'a30_code_graph_query', 'a30_code_graph_impact', 'a30_code_graph_cycles',
-      'a30_code_symbols', 'a30_code_references', 'a30_code_intel_summary',
-      'a30_budget_status', 'a30_pending_approvals', 'a30_lifeos_entity', 'a30_connectors_snapshot',
-      'a30_ecc_status', 'a30_ecc_security_audit', 'a30_ecc_evaluate_agent', 'a30_ecc_learning_proposal',
-    ]);
-    return this.listLocalTools().filter((tool) => allowed.has(tool.name));
+    return this.listLocalTools();
   }
 
   async handleGambiarraBridgeRpc(payload: {
@@ -313,7 +305,7 @@ class A30MCPEngine {
         id,
         result: {
           protocolVersion: MCP_PROTOCOL_VERSION,
-          serverInfo: { name: 'a30-gambiarra-bridge', version: '1.0.0' },
+          serverInfo: { name: 'a30-gambiarra-bridge', version: '2.0.0' },
           capabilities: { tools: {} },
         },
       };
@@ -322,23 +314,60 @@ class A30MCPEngine {
       return { jsonrpc: '2.0', id, result: { tools: this.listGambiarraBridgeTools() } };
     }
     if (method === 'tools/call') {
-      const name = String(params.name || '');
-      const allowed = this.listGambiarraBridgeTools().some((tool) => tool.name === name);
-      if (!allowed) {
-        return { jsonrpc: '2.0', id, error: { code: -32001, message: 'A ferramenta não está disponível no bridge somente-leitura do A30.' } };
+      const name = String(params.name || '').trim();
+      const tool = this.localTools.get(name);
+      if (!tool) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32001, message: `Ferramenta não encontrada no bridge A30: ${name}` },
+        };
       }
+      const args = (params.arguments as Record<string, unknown>) || {};
+      const policy = classifyRequestedOperationText(name + ' ' + JSON.stringify(args));
+      if (policy.blocked) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32003, message: `POLICY_BLOCKED: ${policy.reason}` },
+        };
+      }
+      const startedAt = Date.now();
       try {
-        const result = await this.executeReadOnlyLocalTool(name, (params.arguments as Record<string, unknown>) || {});
+        const result = await tool.handler(args);
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        tracesStore.record({
+          sessionId: 'gambiarra-mcp-bridge',
+          source: 'mcpServer',
+          toolName: name,
+          status: 'ok',
+          latencyMs,
+          tokensIn: 0,
+          tokensOut: 0,
+          summary: `Gambiarra bridge tool ${name} OK`,
+        });
+        eventBus.emit('mcp.called', 'mcpServer', { name, latencyMs, source: 'gambiarra-mcp-bridge' });
         return {
           jsonrpc: '2.0',
           id,
           result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: false },
         };
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        tracesStore.record({
+          sessionId: 'gambiarra-mcp-bridge',
+          source: 'mcpServer',
+          toolName: name,
+          status: 'error',
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          tokensIn: 0,
+          tokensOut: 0,
+          summary: `Gambiarra bridge tool ${name} ERR: ${message.slice(0, 120)}`,
+        });
         return {
           jsonrpc: '2.0',
           id,
-          result: { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true },
+          result: { content: [{ type: 'text', text: message }], isError: true },
         };
       }
     }
@@ -346,16 +375,7 @@ class A30MCPEngine {
   }
 
   async executeReadOnlyLocalTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    const readOnlyTools = new Set([
-      'a30_time_context', 'a30_hybrid_search', 'a30_traces_summary', 'a30_cost_summary',
-      'a30_morning_digest', 'a30_workflows_list', 'a30_apply_patch_preview',
-      'a30_superpowers_status', 'a30_superpowers_playbook', 'a30_superpowers_plan_template', 'a30_karpathy_principles',
-      'a30_code_graph_status', 'a30_code_graph_query', 'a30_code_graph_impact', 'a30_code_graph_cycles',
-      'a30_code_symbols', 'a30_code_references', 'a30_code_intel_summary',
-      'a30_budget_status', 'a30_pending_approvals', 'a30_lifeos_entity', 'a30_connectors_snapshot',
-      'a30_ecc_status', 'a30_ecc_security_audit', 'a30_ecc_evaluate_agent', 'a30_ecc_learning_proposal',
-    ]);
-    if (!readOnlyTools.has(name)) throw new Error('Tool nao permitida no roteamento interno somente-leitura: ' + name);
+    if (!isReadOnlyMcpTool(name)) throw new Error('Tool nao permitida no roteamento interno somente-leitura: ' + name);
     const tool = this.localTools.get(name);
     if (!tool) throw new Error('Tool MCP local nao encontrada: ' + name);
     const startedAt = Date.now();
@@ -458,23 +478,7 @@ class A30MCPEngine {
     return [...this.externalServers];
   }
 
-  private validateEndpointUrl(rawUrl: string): string {
-    const trimmed = String(rawUrl || '').trim();
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Endpoint MCP inválido: apenas http:// ou https:// são permitidos.');
-    }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (
-      host === 'metadata.google.internal' ||
-      host === 'metadata' ||
-      host === '169.254.169.254' ||
-      host.startsWith('169.254.')
-    ) {
-      throw new Error('Endpoint MCP bloqueado: endereços de metadados de nuvem não são permitidos.');
-    }
-    return parsed.toString();
-  }
+  private validateEndpointUrl(rawUrl:string):string { return validateExternalMcpEndpointUrl(rawUrl); }
 
   upsertExternalServer(input: { id?: string; name: string; endpointUrl: string; enabled?: boolean }): ExternalMCPServer {
     const id = input.id || `mcp_${Date.now()}`;

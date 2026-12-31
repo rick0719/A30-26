@@ -5,6 +5,12 @@ import {
   type IncomingChatMessage,
 } from './serverAttachments.ts';
 import {
+  createDefaultCatchAllWhatsAppRule,
+  isWildcardContactFilter,
+  isWildcardKeywordFilter,
+  sanitizeWhatsAppRule,
+} from './server/modules/whatsappRules.ts';
+import {
   TELEGRAM_PERSONAL_BRIDGE_PY,
   WHATSAPP_BRIDGE_MJS,
   WHATSAPP_BRIDGE_PACKAGE_JSON,
@@ -145,8 +151,8 @@ let watcherStarted = false;
 
 function createDefaultStore(): ConnectorsStateStore {
   return {
-    whatsappApprovalMode: 'approval',
-    whatsappRules: [],
+    whatsappApprovalMode: 'auto_rules',
+    whatsappRules: [createDefaultCatchAllWhatsAppRule()],
     customConnectors: [],
     pendingApprovals: [],
     lastSummary: null,
@@ -269,7 +275,7 @@ async function hydrateConnectorsConfigFromHost(
       store.whatsappApprovalMode = parsed.whatsappApprovalMode;
     }
     if (Array.isArray(parsed.whatsappRules)) {
-      store.whatsappRules = parsed.whatsappRules;
+      store.whatsappRules = parsed.whatsappRules.map((rule) => sanitizeWhatsAppRule(rule));
     }
     if (Array.isArray(parsed.customConnectors)) {
       store.customConnectors = parsed.customConnectors;
@@ -1570,6 +1576,7 @@ const CONTACT_ROLE_WORDS = new Set([
   'contato',
 ]);
 
+
 function matchesWhatsAppContactFilter(
   ruleOrFilter: WhatsAppAutoRule | string,
   msg: ConnectorMessage,
@@ -1580,10 +1587,14 @@ function matchesWhatsAppContactFilter(
       ? ({ contactFilter: ruleOrFilter } as Partial<WhatsAppAutoRule>)
       : ruleOrFilter;
   const filterRaw = String(ruleObj.contactFilter || '').trim();
-  const resolvedPhone = String(ruleObj.resolvedPhone || '').replace(/\D/g, '');
-  const resolvedJid = String(ruleObj.resolvedJid || '').trim().toLowerCase();
+  const isWildcard = isWildcardContactFilter(filterRaw);
+  const resolvedPhone = isWildcard ? '' : String(ruleObj.resolvedPhone || '').replace(/\D/g, '');
+  const resolvedJid = isWildcard ? '' : String(ruleObj.resolvedJid || '').trim().toLowerCase();
 
-  if ((!filterRaw || filterRaw === '*') && !resolvedPhone && !resolvedJid) return true;
+  if (isWildcard) {
+    // Catch-all rules reply to all direct/private chats and skip groups by default to avoid spam
+    return !msg.isGroup;
+  }
 
   const msgThread = String(msg.threadId || '').trim().toLowerCase();
   const msgAddr = String(msg.senderAddress || '').trim().toLowerCase();
@@ -1674,20 +1685,48 @@ async function generateAutoReplyWithFallback(
     }
   }
 
+  const preferred = String(store.preferredModel || '').trim();
+  const isGambiarraSelected = preferred.startsWith('gambiarra::');
+  if (isGambiarraSelected || (!nvidiaApiKey && !deps.hasGeminiApiKey?.())) {
+    const targetModel = isGambiarraSelected
+      ? preferred
+      : `gambiarra::${String(process.env.GAMBIARRA_DEFAULT_MODEL || 'opencode/deepseek-v4.1-flash-free').trim()}`;
+    try {
+      const completion = await deps.callNvidiaChat(
+        '',
+        targetModel,
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        false,
+        0.15,
+        900
+      );
+      const choices = completion.choices as Array<{ message?: { content?: string } }> | undefined;
+      const reply = deps.stripThinkTags(String(choices?.[0]?.message?.content || '')).trim();
+      if (reply) {
+        return { reply, modelUsed: String(completion._actualModel || targetModel), errors };
+      }
+      errors.push(`${targetModel}: resposta vazia`);
+    } catch (err) {
+      errors.push(`${targetModel}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return { reply: '', modelUsed: '', errors };
+  }
+
   const candidateModels = Array.from(
     new Set(
       [
-        store.preferredModel || '',
-        'deepseek-ai/deepseek-v4.1-flash',
+        preferred,
+        'nvidia/nemotron-3.5-lightning-30b-a3b',
+        'nvidia/nemotron-3.5-bolt-e4b',
         'minimaxai/minimax-m3.1-flash',
         'qwen/qwen3.5-397b-a17b',
         'mistralai/mistral-large-4',
-        'nvidia/nemotron-3-ultra-550b-a55b',
         'qwen/qwen3-coder-480b',
-        'nvidia/nemotron-3.5-lightning-30b-a3b',
         'poolside/laguna-xs-2.1',
         'moonshotai/kimi-k3.1-pro',
-        'nvidia/nemotron-3.5-bolt-e4b',
       ].filter(Boolean)
     )
   );
@@ -1760,8 +1799,12 @@ async function runWhatsAppAutoRules(
   if (store.whatsappApprovalMode !== 'auto_rules' || !hostUrl) return [];
   const activeRules = store.whatsappRules.filter((r) => r.enabled);
   if (activeRules.length === 0) return [];
-  if (!nvidiaApiKey && !deps.hasGeminiApiKey?.()) {
-    const errMsg = 'Nenhuma chave de IA (NVIDIA ou Gemini) configurada para responder automaticamente.';
+  // Gambiarra runs locally or via the connected Windows host without requiring external API keys.
+  const canUseGambiarra = Boolean(
+    String(store.preferredModel || '').startsWith('gambiarra::') || (!nvidiaApiKey && !deps.hasGeminiApiKey?.())
+  );
+  if (!canUseGambiarra && !nvidiaApiKey && !deps.hasGeminiApiKey?.()) {
+    const errMsg = 'Nenhum modelo ou provedor de IA disponível para responder automaticamente.';
     store.lastAutoReplyError = errMsg;
     return [];
   }
@@ -1845,8 +1888,8 @@ async function runWhatsAppAutoRules(
     for (const msg of candidates) {
       const matchedRule = activeRules.find((rule) => {
         if (!matchesWhatsAppContactFilter(rule, msg, androidPhoneMap)) return false;
+        if (isWildcardKeywordFilter(rule.keywordFilter)) return true;
         const kwRaw = rule.keywordFilter.trim().toLowerCase();
-        if (!kwRaw) return true;
         const kwNorm = normalizeWhatsAppMatchText(kwRaw);
         const searchableNorm = normalizeWhatsAppMatchText(
           [msg.body, msg.mediaAnalysis].filter(Boolean).join(' ')
@@ -1862,7 +1905,7 @@ async function runWhatsAppAutoRules(
 
       const tid = msg.threadId || msg.senderAddress || '';
       const resolvedLabel =
-        matchedRule.resolvedName ||
+        (!isWildcardContactFilter(matchedRule.contactFilter) && matchedRule.resolvedName) ||
         androidPhoneMap.get(String(msg.senderAddress || tid).replace(/\D/g, '').slice(-8)) ||
         msg.sender;
 
@@ -2095,7 +2138,20 @@ async function resolveRulesContactBindings(
   let changed = false;
   for (const rule of rules) {
     const cf = String(rule.contactFilter || '').trim();
-    if (!cf || cf === '*') continue;
+    if (isWildcardContactFilter(cf)) {
+      const sanitized = sanitizeWhatsAppRule(rule);
+      if (
+        sanitized.contactFilter !== rule.contactFilter ||
+        sanitized.keywordFilter !== rule.keywordFilter ||
+        sanitized.resolvedName !== rule.resolvedName ||
+        sanitized.resolvedPhone !== rule.resolvedPhone ||
+        sanitized.resolvedJid !== rule.resolvedJid
+      ) {
+        Object.assign(rule, sanitized);
+        changed = true;
+      }
+      continue;
+    }
     if (rule.resolvedPhone && rule.resolvedJid) continue;
     try {
       const resolved = await resolveWhatsAppContactTarget(deps, hostUrl, hostToken, cf);

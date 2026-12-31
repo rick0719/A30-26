@@ -1,4 +1,4 @@
-export type WorkspaceTab = 'dashboard' | 'browser' | 'code' | 'skills' | 'connectors' | 'host' | 'videocall' | 'architecture' | 'upgrades';
+export type WorkspaceTab = 'dashboard' | 'browser' | 'code' | 'skills' | 'connectors' | 'host' | 'videocall' | 'architecture' | 'upgrades' | 'policygate';
 
 export type CodeLanguage =
   | 'auto'

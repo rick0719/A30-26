@@ -233,6 +233,22 @@ export function getWsUrl(): string {
 }
 
 export const api = {
+  getPolicyGateConfig: () =>
+    requestJson<{ ok: boolean; config: Record<string, unknown>; updatedAt?: number }>('/api/policy-gate/config'),
+
+  savePolicyGateConfig: (config: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; config: Record<string, unknown>; updatedAt: number }>('/api/policy-gate/config', {
+      method: 'PUT',
+      body: JSON.stringify({ config }),
+    }),
+
+  resetPolicyGateConfig: () =>
+    requestJson<{ ok: boolean; config: Record<string, unknown> }>('/api/policy-gate/config/reset', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+
   getSessionStatus: async () => {
     const res = await requestJson<SessionStatus & { sessionToken?: string }>('/api/session/status');
     if (res.sessionToken) {
@@ -1994,33 +2010,161 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getOpenCodeStatus: (a30SessionId: string, projectName: string) =>
-    requestJson<{ ok: boolean; uiAccessToken: string; uiPort: number; status: { available: boolean; version?: string; workspaceRoot: string; providers?: Array<{ id: string; name: string; models: string[] }>; agents?: Array<{ name: string; description?: string; mode?: string }>; error?: string } }>('/api/opencode/status?sessionId=' + encodeURIComponent(a30SessionId) + '&projectName=' + encodeURIComponent(projectName)),
+  getOpenCodeStatus: (a30SessionId?: string, projectName?: string) => {
+    const qs = new URLSearchParams();
+    if (a30SessionId) qs.set('sessionId', a30SessionId);
+    if (projectName) qs.set('projectName', projectName);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<{
+      ok: boolean;
+      uiAccessToken?: string;
+      uiPort?: number;
+      status: {
+        available: boolean;
+        transport?: 'local' | 'remote-gambiarra';
+        version?: string;
+        workspaceRoot: string;
+        providers?: Array<{ id: string; name: string; models: string[] }>;
+        agents?: Array<{ name: string; description?: string; mode?: string }>;
+        error?: string;
+      };
+    }>(`/api/opencode/status${suffix}`);
+  },
 
   listOpenCodeFiles: (a30SessionId: string, projectName: string, directory: string, depth = 4) =>
-    requestJson<{ itens: Array<{ tipo: 'dir' | 'file'; caminho: string; relativo: string }>; root: string }>('/api/opencode/workspace/list', {
-      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, directory, depth }),
-    }),
+    requestJson<{ itens: Array<{ tipo: 'dir' | 'file'; caminho: string; relativo: string }>; root: string }>(
+      '/api/opencode/workspace/list',
+      {
+        method: 'POST',
+        body: JSON.stringify({ a30SessionId, projectName, directory, depth }),
+      }
+    ),
 
   readOpenCodeFile: (a30SessionId: string, projectName: string, filePath: string) =>
     requestJson<{ conteudo: string; caminho: string }>('/api/opencode/workspace/read', {
-      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, filePath }),
+      method: 'POST',
+      body: JSON.stringify({ a30SessionId, projectName, filePath }),
     }),
 
   writeOpenCodeFile: (a30SessionId: string, projectName: string, filePath: string, content: string) =>
     requestJson<{ caminho: string; bytes: number }>('/api/opencode/workspace/write', {
-      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, filePath, content }),
+      method: 'POST',
+      body: JSON.stringify({ a30SessionId, projectName, filePath, content }),
     }),
 
   createOpenCodeDirectory: (a30SessionId: string, projectName: string, directory: string) =>
     requestJson<{ caminho: string }>('/api/opencode/workspace/mkdir', {
-      method: 'POST', body: JSON.stringify({ a30SessionId, projectName, directory }),
+      method: 'POST',
+      body: JSON.stringify({ a30SessionId, projectName, directory }),
     }),
 
-  runOpenCodePrompt: (payload: { a30SessionId: string; prompt: string; projectName?: string; language?: string; currentFile?: string; currentCode?: string; projectGoal?: string }) =>
-    requestJson<{ ok: boolean; result: { sessionId: string; text: string; workspaceRoot: string; model?: string } }>('/api/opencode/prompt', {
+  getOpenCodeWorkspaceStats: (a30SessionId: string, projectName: string, subPath?: string) =>
+    requestJson<{
+      folders: number;
+      files: number;
+      lines: number;
+      bytes: number;
+      topLanguage: string;
+      exact: boolean;
+      root: string;
+    }>('/api/opencode/workspace/stats', {
+      method: 'POST',
+      body: JSON.stringify({ a30SessionId, projectName, ...(subPath ? { subPath } : {}) }),
+    }),
+
+  runOpenCodePrompt: (payload: {
+    a30SessionId?: string;
+    prompt: string;
+    agent?: 'build' | 'plan';
+    async?: boolean;
+    projectName?: string;
+    language?: string;
+    currentFile?: string;
+    currentCode?: string;
+    projectGoal?: string;
+    model?: string;
+    workspaceRoot?: string;
+    workspaceTree?: string[];
+  }) =>
+    requestJson<{
+      ok: boolean;
+      async?: boolean;
+      result: {
+        sessionId: string;
+        text?: string;
+        workspaceRoot: string;
+        model?: string;
+        agent?: 'build' | 'plan';
+        startedAt?: number;
+        baselineCount?: number;
+        transport?: 'local' | 'remote-gambiarra';
+        graphify?: {
+          ready: boolean;
+          mode: 'cli' | 'fallback';
+          root: string;
+          nodeCount: number;
+          edgeCount: number;
+          projectCount: number;
+          projects: string[];
+          updatedAt: number;
+        } | null;
+        toolSteps?: Array<{
+          name: string;
+          status: 'completed' | 'error' | 'running';
+          args: Record<string, unknown>;
+          outputSummary?: string;
+          timestamp: number;
+        }>;
+      };
+    }>('/api/opencode/prompt', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  pollOpenCodeSession: (sessionId: string, sinceTimestamp = 0, baselineCount?: number) => {
+    const params = new URLSearchParams({ since: String(Math.floor(sinceTimestamp)) });
+    if (typeof baselineCount === 'number' && Number.isFinite(baselineCount) && baselineCount >= 0) {
+      params.set('baseline', String(Math.floor(baselineCount)));
+    }
+    return requestJson<{
+      ok: boolean;
+      status: {
+        sessionId: string;
+        workspaceRoot: string;
+        done: boolean;
+        waitingForModel?: boolean;
+        text: string;
+        finish?: string;
+        degradedResponse?: boolean;
+        sessionError?: string;
+        toolSteps: Array<{
+          name: string;
+          status: 'completed' | 'error' | 'running';
+          args: Record<string, unknown>;
+          outputSummary?: string;
+          timestamp: number;
+        }>;
+      };
+    }>(`/api/opencode/session/${encodeURIComponent(sessionId)}?${params.toString()}`);
+  },
+
+  buildOpenCodeGraphify: (workspaceRoot: string, force = false) =>
+    requestJson<{
+      ok: boolean;
+      graphify: {
+        ready: boolean;
+        mode: 'cli' | 'fallback';
+        root: string;
+        nodeCount: number;
+        edgeCount: number;
+        projectCount: number;
+        projects: string[];
+        reportMarkdown: string;
+        updatedAt: number;
+      };
+    }>('/api/opencode/graphify', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceRoot, force }),
     }),
 
   getGambiarraStatus: () =>
@@ -2028,6 +2172,7 @@ export const api = {
       ok: boolean;
       status: {
         available: boolean;
+        transport?: 'local' | 'remote';
         version?: string;
         modelCount: number;
         agentCount: number;
@@ -2041,7 +2186,15 @@ export const api = {
   getGambiarraAgents: () =>
     requestJson<{
       ok: boolean;
-      agents: Array<{ id: string; name: string; description: string; mode: string; hidden: boolean }>;
+      agents: Array<{
+        id: string;
+        name: string;
+        description: string;
+        mode: string;
+        hidden: boolean;
+        readOnly?: boolean;
+        supportsWrite?: boolean;
+      }>;
     }>('/api/gambiarra/agents'),
 
   getGambiarraModels: () =>
@@ -2060,7 +2213,7 @@ export const api = {
   runGambiarraPrompt: (payload: { text: string; model?: string; title?: string; agent?: string; scope?: string }) =>
     requestJson<{
       ok: boolean;
-      result: { sessionId: string; model?: string; text: string; finish?: string };
+      result: { sessionId: string; model?: string; agent?: string; transport?: 'local' | 'remote'; text: string; finish?: string };
     }>('/api/gambiarra/prompt', {
       method: 'POST',
       body: JSON.stringify(payload),
